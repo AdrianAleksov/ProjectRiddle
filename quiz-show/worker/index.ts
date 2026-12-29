@@ -1,18 +1,11 @@
 /// <reference path="../worker-configuration.d.ts" />
 import { DurableObject } from 'cloudflare:workers'
+import { parseQuiz, type Quiz } from '../shared/quiz'
 import type { ClientMessage, GameState, Phase, Role } from '../shared/types'
-
-// Hardcoded for now. Later this comes from a saved quiz.
-const QUESTION = {
-  text: 'Which of these are planets?',
-  options: ['Mars', 'The Moon', 'Venus', 'The Sun'],
-  correct: [0, 2],
-  durationMs: 20_000,
-}
 
 type User = { email: string; role: Role }
 type Answer = { picks: number[]; ms: number }
-type Game = { phase: Phase; startedAt: number }
+type Game = { phase: Phase; index: number; startedAt: number }
 
 export class GameRoom extends DurableObject<Env> {
   async fetch(request: Request) {
@@ -37,12 +30,24 @@ export class GameRoom extends DurableObject<Env> {
       return
     }
     const game = await this.game()
+    const quiz = await this.ctx.storage.get<Quiz>('quiz')
+    const question = quiz?.questions[game.index]
+
+    // Loading copies the quiz, so later edits can't change a running show
+    if (msg.type === 'load' && user.role === 'host' && game.phase === 'lobby') {
+      const row = await this.env.DB.prepare('SELECT data FROM quizzes WHERE id = ?')
+        .bind(String(msg.quizId))
+        .first<{ data: string }>()
+      if (row) await this.ctx.storage.put('quiz', JSON.parse(row.data))
+      await this.broadcast()
+    }
 
     if (msg.type === 'host' && user.role === 'host') {
-      if (msg.action === 'start' && game.phase === 'lobby') {
-        const startedAt = Date.now()
-        await this.ctx.storage.put('game', { phase: 'question', startedAt })
-        await this.ctx.storage.setAlarm(startedAt + QUESTION.durationMs)
+      if (msg.action === 'start' && game.phase === 'lobby' && quiz) {
+        await this.ask(quiz, 0)
+      } else if (msg.action === 'next' && game.phase === 'reveal' && quiz) {
+        if (game.index + 1 < quiz.questions.length) await this.ask(quiz, game.index + 1)
+        else await this.ctx.storage.put('game', { ...game, phase: 'ended' })
       } else if (msg.action === 'lock' && game.phase === 'question') {
         await this.lock()
       } else if (msg.action === 'reveal' && game.phase === 'locked') {
@@ -50,18 +55,19 @@ export class GameRoom extends DurableObject<Env> {
       } else if (msg.action === 'reset') {
         await this.ctx.storage.deleteAlarm()
         await this.ctx.storage.deleteAll()
+        if (quiz) await this.ctx.storage.put('quiz', quiz)
       }
       await this.broadcast()
     }
 
     if (msg.type === 'answer' && user.role === 'player') {
       const ms = Date.now() - game.startedAt
-      if (game.phase !== 'question' || ms > QUESTION.durationMs) return
+      if (game.phase !== 'question' || !question || ms > question.durationSeconds * 1000) return
       if (!Array.isArray(msg.picks)) return
       const picks = [...new Set(msg.picks)].filter(
-        (i) => Number.isInteger(i) && i >= 0 && i < QUESTION.options.length,
+        (i) => Number.isInteger(i) && i >= 0 && i < question.options.length,
       )
-      const key = `answer:${user.email}`
+      const key = `answer:${game.index}:${user.email}`
       if (!picks.length || (await this.ctx.storage.get(key))) return
       await this.ctx.storage.put(key, { picks, ms })
       await this.broadcast()
@@ -79,8 +85,14 @@ export class GameRoom extends DurableObject<Env> {
     await this.broadcast()
   }
 
+  private async ask(quiz: Quiz, index: number) {
+    const startedAt = Date.now()
+    await this.ctx.storage.put('game', { phase: 'question', index, startedAt })
+    await this.ctx.storage.setAlarm(startedAt + quiz.questions[index].durationSeconds * 1000)
+  }
+
   private async game(): Promise<Game> {
-    return (await this.ctx.storage.get<Game>('game')) ?? { phase: 'lobby', startedAt: 0 }
+    return (await this.ctx.storage.get<Game>('game')) ?? { phase: 'lobby', index: 0, startedAt: 0 }
   }
 
   private async lock() {
@@ -90,14 +102,16 @@ export class GameRoom extends DurableObject<Env> {
 
   private async broadcast(leaving?: WebSocket) {
     const game = await this.game()
-    const answers = await this.ctx.storage.list<Answer>({ prefix: 'answer:' })
+    const answers = await this.ctx.storage.list<Answer>({ prefix: `answer:${game.index}:` })
+    const quiz = await this.ctx.storage.get<Quiz>('quiz')
+    const question = quiz?.questions[game.index]
     const sockets = this.ctx
       .getWebSockets()
       .filter((s) => s !== leaving && s.readyState === WebSocket.OPEN)
     const users = sockets.map((s) => s.deserializeAttachment() as User)
     const players = new Set(users.filter((u) => u.role === 'player').map((u) => u.email)).size
     const reveal = game.phase === 'reveal'
-    const counts = QUESTION.options.map(
+    const counts = question?.options.map(
       (_, i) => [...answers.values()].filter((a) => a.picks.includes(i)).length,
     )
 
@@ -108,14 +122,19 @@ export class GameRoom extends DurableObject<Env> {
         phase: game.phase,
         players,
         answered: answers.size,
+        quizTitle: quiz?.title,
+        index: game.index,
+        total: quiz?.questions.length ?? 0,
         question:
-          game.phase === 'lobby' ? undefined : { text: QUESTION.text, options: QUESTION.options },
+          game.phase === 'lobby' || game.phase === 'ended' || !question
+            ? undefined
+            : { text: question.text, options: question.options },
         remainingMs:
-          game.phase === 'question'
-            ? Math.max(0, game.startedAt + QUESTION.durationMs - Date.now())
+          game.phase === 'question' && question
+            ? Math.max(0, game.startedAt + question.durationSeconds * 1000 - Date.now())
             : 0,
-        mine: answers.get(`answer:${users[n].email}`),
-        correct: reveal ? QUESTION.correct : undefined,
+        mine: answers.get(`answer:${game.index}:${users[n].email}`),
+        correct: reveal ? question?.correct : undefined,
         counts: reveal ? counts : undefined,
       }
       socket.send(JSON.stringify(state))
@@ -123,27 +142,73 @@ export class GameRoom extends DurableObject<Env> {
   }
 }
 
+// DEVELOPMENT LOGIN: trusts the typed email. Google sign-in replaces this.
+function getUser(url: URL, env: Env): User | null {
+  const email = url.searchParams.get('email')?.trim().toLowerCase()
+  if (String(env.DEV_LOGIN) !== 'true' || !email) return null
+  const admins = String(env.ADMIN_EMAILS).toLowerCase().split(',').map((s) => s.trim())
+  return { email, role: admins.includes(email) ? 'host' : 'player' }
+}
+
+async function quizApi(request: Request, env: Env, id?: string) {
+  if (request.method === 'GET' && !id) {
+    const { results } = await env.DB.prepare(
+      'SELECT id, title FROM quizzes ORDER BY created_at DESC',
+    ).all()
+    return Response.json(results)
+  }
+  if ((request.method === 'POST' && !id) || (request.method === 'PUT' && id)) {
+    const text = await request.text()
+    if (text.length > 200_000) return new Response('File is too large', { status: 413 })
+    let quiz: Quiz
+    try {
+      quiz = parseQuiz(JSON.parse(text))
+    } catch (error) {
+      return new Response((error as Error).message, { status: 400 })
+    }
+    if (id) {
+      const { meta } = await env.DB.prepare('UPDATE quizzes SET title = ?, data = ? WHERE id = ?')
+        .bind(quiz.title, JSON.stringify(quiz), id)
+        .run()
+      return new Response(null, { status: meta.changes ? 204 : 404 })
+    }
+    await env.DB.prepare('INSERT INTO quizzes (id, title, data, created_at) VALUES (?, ?, ?, ?)')
+      .bind(crypto.randomUUID(), quiz.title, JSON.stringify(quiz), Date.now())
+      .run()
+    return new Response(null, { status: 201 })
+  }
+  if (request.method === 'GET') {
+    const row = await env.DB.prepare('SELECT data FROM quizzes WHERE id = ?')
+      .bind(id)
+      .first<{ data: string }>()
+    return row ? new Response(row.data) : new Response('Not found', { status: 404 })
+  }
+  if (request.method === 'DELETE' && id) {
+    await env.DB.prepare('DELETE FROM quizzes WHERE id = ?').bind(id).run()
+    return new Response(null, { status: 204 })
+  }
+  return new Response('Not allowed', { status: 405 })
+}
+
 export default {
   async fetch(request: Request, env: Env) {
     const url = new URL(request.url)
     if (url.pathname === '/api/health') return Response.json({ ok: true })
 
+    const user = getUser(url, env)
+    if (!user) return new Response('Unauthorized', { status: 401 })
+
     if (url.pathname === '/api/ws') {
       if (request.headers.get('Upgrade') !== 'websocket') {
         return new Response('Expected WebSocket', { status: 426 })
       }
-      // DEVELOPMENT LOGIN: trusts the typed email. Google sign-in replaces this.
-      const email = url.searchParams.get('email')?.trim().toLowerCase()
-      if (String(env.DEV_LOGIN) !== 'true' || !email) {
-        return new Response('Unauthorized', { status: 401 })
-      }
-      const admins = String(env.ADMIN_EMAILS).toLowerCase().split(',').map((s) => s.trim())
-      const user: User = { email, role: admins.includes(email) ? 'host' : 'player' }
-
       const headers = new Headers(request.headers)
       headers.set('x-user', JSON.stringify(user))
       return env.GAME_ROOM.getByName('main').fetch(new Request(request, { headers }))
     }
+
+    const match = url.pathname.match(/^\/api\/quizzes(?:\/([\w-]+))?$/)
+    if (match && user.role === 'host') return quizApi(request, env, match[1])
 
     return new Response('Not found', { status: 404 })
   },

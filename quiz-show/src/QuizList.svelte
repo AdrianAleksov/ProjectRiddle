@@ -1,0 +1,94 @@
+<script lang="ts">
+  import QuizEditor from './QuizEditor.svelte'
+  import type { Quiz } from '../shared/quiz'
+  let { email, load }: { email: string; load: (id: string) => void } = $props()
+
+  let quizzes = $state<{ id: string; title: string }[]>([])
+  let error = $state('')
+  let editing = $state<{ id?: string; quiz: Quiz } | null>(null)
+
+  function create() {
+    editing = {
+      quiz: {
+        version: 1,
+        title: '',
+        questions: [{ text: '', options: ['', '', '', ''], correct: [], durationSeconds: 20 }],
+      },
+    }
+  }
+
+  async function edit(id: string) {
+    const res = await api(`/${id}`)
+    if (res.ok) editing = { id, quiz: await res.json() }
+    else error = 'Could not open that quiz.'
+  }
+
+  async function save(quiz: Quiz) {
+    const id = editing?.id
+    const res = await api(id ? `/${id}` : '', {
+      method: id ? 'PUT' : 'POST',
+      body: JSON.stringify(quiz),
+    })
+    if (!res.ok) return `Save failed: ${await res.text()}`
+    editing = null
+    await refresh()
+    return ''
+  }
+
+  const api = (path = '', init?: RequestInit) =>
+    fetch(`/api/quizzes${path}?email=${encodeURIComponent(email)}`, init)
+
+  async function refresh() {
+    const res = await api()
+    if (res.ok) quizzes = await res.json()
+    else error = 'Could not load quizzes. Check the database setup.'
+  }
+
+  async function importFile(event: Event) {
+    const input = event.currentTarget as HTMLInputElement
+    const file = input.files?.[0]
+    if (!file) return
+    const res = await api('', { method: 'POST', body: await file.text() })
+    error = res.ok ? '' : `Import failed: ${await res.text()}`
+    input.value = ''
+    await refresh()
+  }
+
+  async function download(id: string, title: string) {
+    const res = await api(`/${id}`)
+    const link = document.createElement('a')
+    link.href = URL.createObjectURL(await res.blob())
+    link.download = `${title}.json`
+    link.click()
+    URL.revokeObjectURL(link.href)
+  }
+
+  async function remove(id: string, title: string) {
+    if (!confirm(`Delete "${title}"?`)) return
+    await api(`/${id}`, { method: 'DELETE' })
+    await refresh()
+  }
+
+  refresh()
+</script>
+
+{#if editing}
+  <QuizEditor initial={editing.quiz} {save} cancel={() => (editing = null)} />
+{:else}
+<h2>Saved quizzes</h2>
+<button onclick={create}>New quiz</button>
+<label>Import a quiz file <input type="file" accept=".json" onchange={importFile} /></label>
+{#if error}<p role="alert">{error}</p>{/if}
+
+{#each quizzes as quiz (quiz.id)}
+  <details>
+    <summary>{quiz.title} ⋯</summary>
+    <button onclick={() => load(quiz.id)}>Load</button>
+    <button onclick={() => edit(quiz.id)}>Edit</button>
+    <button onclick={() => download(quiz.id, quiz.title)}>Download</button>
+    <button onclick={() => remove(quiz.id, quiz.title)}>Delete</button>
+  </details>
+{:else}
+  <p>No quizzes yet. Create or import one.</p>
+{/each}
+{/if}

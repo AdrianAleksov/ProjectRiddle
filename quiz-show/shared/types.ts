@@ -1,9 +1,10 @@
-export type Phase = 'lobby' | 'question' | 'locked' | 'reveal'
+export type Phase = 'lobby' | 'question' | 'locked' | 'reveal' | 'ended'
 export type Role = 'host' | 'player'
-export type HostAction = 'start' | 'lock' | 'reveal' | 'reset'
+export type HostAction = 'start' | 'lock' | 'reveal' | 'next' | 'reset'
 
 export type ClientMessage =
   | { type: 'host'; action: HostAction }
+  | { type: 'load'; quizId: string }
   | { type: 'answer'; picks: number[] }
 
 export interface GameState {
@@ -12,6 +13,9 @@ export interface GameState {
   phase: Phase
   players: number
   answered: number
+  quizTitle?: string
+  index: number
+  total: number
   question?: { text: string; options: string[] }
   remainingMs: number
   mine?: { picks: number[]; ms: number }

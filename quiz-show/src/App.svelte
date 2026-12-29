@@ -1,4 +1,5 @@
 <script lang="ts">
+  import QuizList from './QuizList.svelte'
   import type { ClientMessage, GameState } from '../shared/types'
 
   let email = $state(sessionStorage.getItem('email') ?? '')
@@ -11,6 +12,7 @@
 
   let socket: WebSocket
   let endsAt = 0
+  let shown = 0
 
   function connect() {
     joined = true
@@ -24,7 +26,8 @@
       endsAt = performance.now() + game.remainingMs
       secondsLeft = Math.ceil(game.remainingMs / 1000)
       if (game.mine) picks = game.mine.picks
-      else if (game.phase === 'lobby') picks = []
+      else if (game.index !== shown || game.phase === 'lobby') picks = []
+      shown = game.index
     }
     socket.onclose = (event) => {
       online = false
@@ -51,7 +54,7 @@
     <button onclick={connect} disabled={!email.includes('@')}>Join</button>
   {:else if notice}
     <p>{notice}</p>
-  {:else if !game || !online}
+  {:else if !game || (!online && game.role !== 'host')}
     <p>Connecting… If this stays, check .dev.vars and restart the server.</p>
   {:else}
     <p>{game.role === 'host' ? 'Showrunner' : 'Player'}: {email}</p>
@@ -59,16 +62,26 @@
 
     {#if game.role === 'host'}
       <div class="controls">
-        <button onclick={() => send({ type: 'host', action: 'start' })} disabled={game.phase !== 'lobby'}>Start</button>
+        <button onclick={() => send({ type: 'host', action: 'start' })} disabled={game.phase !== 'lobby' || !game.total}>Start</button>
         <button onclick={() => send({ type: 'host', action: 'lock' })} disabled={game.phase !== 'question'}>Lock</button>
         <button onclick={() => send({ type: 'host', action: 'reveal' })} disabled={game.phase !== 'locked'}>Reveal</button>
+        <button onclick={() => send({ type: 'host', action: 'next' })} disabled={game.phase !== 'reveal'}>
+          {game.index + 1 < game.total ? 'Next question' : 'Finish'}
+        </button>
         <button onclick={() => send({ type: 'host', action: 'reset' })}>Reset</button>
       </div>
+      <p>Loaded quiz: {game.quizTitle ?? 'none'}</p>
+      {#if game.phase === 'lobby'}
+        <QuizList {email} load={(quizId) => send({ type: 'load', quizId })} />
+      {/if}
     {/if}
 
-    {#if !game.question}
+    {#if game.phase === 'ended'}
+      <h1>Quiz finished</h1>
+    {:else if !game.question}
       <h1>Waiting for the host</h1>
     {:else}
+      <p>Question {game.index + 1} of {game.total}</p>
       <h1>{game.question.text}</h1>
       {#if game.phase === 'question'}<p>{secondsLeft} seconds left</p>{/if}
       {#if game.phase === 'locked'}<p>Answers are locked</p>{/if}
