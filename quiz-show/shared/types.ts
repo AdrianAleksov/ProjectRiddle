@@ -16,7 +16,7 @@ export interface GameState {
   quizTitle?: string
   index: number
   total: number
-  question?: { text: string; options: string[] }
+  question?: { text: string; options: string[]; poll?: boolean }
   remainingMs: number
   mine?: { picks: number[]; ms: number }
   correct?: number[] // sent only at reveal

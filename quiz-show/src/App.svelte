@@ -39,7 +39,8 @@
   const send = (msg: ClientMessage) => socket.send(JSON.stringify(msg))
 
   function toggle(i: number) {
-    picks = picks.includes(i) ? picks.filter((p) => p !== i) : [...picks, i]
+    if (game?.question?.poll) picks = [i]
+    else picks = picks.includes(i) ? picks.filter((p) => p !== i) : [...picks, i]
   }
 
   setInterval(() => {
@@ -102,9 +103,9 @@
 
       {#if game.role === 'player'}
         {#if game.mine}
-          <p>Answer locked in at {game.mine.ms} ms</p>
+          <p>{game.question.poll ? 'Vote sent' : `Answer locked in at ${game.mine.ms} ms`}</p>
         {:else if game.phase === 'question'}
-          <button onclick={() => send({ type: 'answer', picks: $state.snapshot(picks) })} disabled={!picks.length}>Submit</button>
+          <button onclick={() => send({ type: 'answer', picks: $state.snapshot(picks) })} disabled={!picks.length}>{game.question.poll ? 'Vote' : 'Submit'}</button>
         {/if}
       {/if}
     {/if}

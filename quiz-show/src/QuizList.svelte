@@ -3,7 +3,7 @@
   import type { Quiz } from '../shared/quiz'
   let { email, load }: { email: string; load: (id: string) => void } = $props()
 
-  let quizzes = $state<{ id: string; title: string }[]>([])
+  let quizzes = $state<{ id: string; title: string; lastEdited: string | null; createdAt: number }[]>([])
   let error = $state('')
   let editing = $state<{ id?: string; quiz: Quiz } | null>(null)
 
@@ -82,7 +82,10 @@
 
 {#each quizzes as quiz (quiz.id)}
   <details>
-    <summary>{quiz.title} ⋯</summary>
+    <summary>
+      {quiz.title} ⋯
+      <small>Last edited {new Date(quiz.lastEdited ?? quiz.createdAt).toLocaleString()}</small>
+    </summary>
     <button onclick={() => load(quiz.id)}>Load</button>
     <button onclick={() => edit(quiz.id)}>Edit</button>
     <button onclick={() => download(quiz.id, quiz.title)}>Download</button>

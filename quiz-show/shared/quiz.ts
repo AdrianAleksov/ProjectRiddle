@@ -1,6 +1,7 @@
 export interface Question {
   text: string
-  options: string[] // exactly 4
+  options: string[] // 2 to 4
+  poll?: boolean // audience vote: no correct answer, not scored
   correct: number[] // positions in options, starting at 0
   durationSeconds: number
 }
@@ -8,6 +9,7 @@ export interface Question {
 export interface Quiz {
   version: 1
   title: string
+  lastEdited?: string // ISO date, set when saved
   questions: Question[]
 }
 
@@ -29,22 +31,26 @@ export function parseQuiz(data: any): Quiz {
     const at = `question ${n + 1}:`
     check(isText(q?.text), `${at} text is missing or too long`)
     check(
-      Array.isArray(q.options) && q.options.length === 4 && q.options.every(isText),
-      `${at} needs exactly 4 options`,
+      Array.isArray(q.options) && q.options.length >= 2 && q.options.length <= 4 && q.options.every(isText),
+      `${at} needs 2 to 4 filled-in answers`,
     )
+    const poll = q.poll === true
     check(
       Array.isArray(q.correct) &&
-        q.correct.length >= 1 &&
         new Set(q.correct).size === q.correct.length &&
-        q.correct.every((i: unknown) => [0, 1, 2, 3].includes(i as number)),
-      `${at} correct must list positions from 0 to 3`,
+        q.correct.every((i: any) => Number.isInteger(i) && i >= 0 && i < q.options.length),
+      `${at} correct must list positions of existing answers`,
+    )
+    check(poll ? q.correct.length === 0 : q.correct.length >= 1,
+      poll ? `${at} a vote can't have correct answers` : `${at} mark at least one correct answer`,
     )
     check(
       Number.isInteger(q.durationSeconds) && q.durationSeconds >= 5 && q.durationSeconds <= 120,
       `${at} durationSeconds must be 5 to 120`,
     )
-    return { text: q.text, options: q.options, correct: q.correct, durationSeconds: q.durationSeconds }
+    return { text: q.text, options: q.options, poll, correct: q.correct, durationSeconds: q.durationSeconds }
   })
 
-  return { version: 1, title: data.title, questions }
+  const lastEdited = Number.isNaN(Date.parse(data.lastEdited)) ? undefined : String(data.lastEdited)
+  return { version: 1, title: data.title, lastEdited, questions }
 }

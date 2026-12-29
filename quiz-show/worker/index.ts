@@ -68,7 +68,7 @@ export class GameRoom extends DurableObject<Env> {
         (i) => Number.isInteger(i) && i >= 0 && i < question.options.length,
       )
       const key = `answer:${game.index}:${user.email}`
-      if (!picks.length || (await this.ctx.storage.get(key))) return
+      if (!picks.length || (question.poll && picks.length !== 1) || (await this.ctx.storage.get(key))) return
       await this.ctx.storage.put(key, { picks, ms })
       await this.broadcast()
     }
@@ -128,7 +128,7 @@ export class GameRoom extends DurableObject<Env> {
         question:
           game.phase === 'lobby' || game.phase === 'ended' || !question
             ? undefined
-            : { text: question.text, options: question.options },
+            : { text: question.text, options: question.options, poll: question.poll },
         remainingMs:
           game.phase === 'question' && question
             ? Math.max(0, game.startedAt + question.durationSeconds * 1000 - Date.now())
@@ -153,7 +153,8 @@ function getUser(url: URL, env: Env): User | null {
 async function quizApi(request: Request, env: Env, id?: string) {
   if (request.method === 'GET' && !id) {
     const { results } = await env.DB.prepare(
-      'SELECT id, title FROM quizzes ORDER BY created_at DESC',
+      `SELECT id, title, json_extract(data, '$.lastEdited') AS lastEdited, created_at AS createdAt
+       FROM quizzes ORDER BY created_at DESC`,
     ).all()
     return Response.json(results)
   }
@@ -166,6 +167,8 @@ async function quizApi(request: Request, env: Env, id?: string) {
     } catch (error) {
       return new Response((error as Error).message, { status: 400 })
     }
+    // Edits get a new date. Imports keep the date in the file.
+    if (id || !quiz.lastEdited) quiz.lastEdited = new Date().toISOString()
     if (id) {
       const { meta } = await env.DB.prepare('UPDATE quizzes SET title = ?, data = ? WHERE id = ?')
         .bind(quiz.title, JSON.stringify(quiz), id)

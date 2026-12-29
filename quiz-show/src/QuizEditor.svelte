@@ -23,6 +23,23 @@
     q.correct = q.correct.includes(i) ? q.correct.filter((c) => c !== i) : [...q.correct, i]
   }
 
+  function resize(n: number, count: number) {
+    const q = quiz.questions[n]
+    q.options = Array.from({ length: count }, (_, i) => q.options[i] ?? '')
+    q.correct = q.correct.filter((i) => i < count)
+  }
+
+  function setPoll(n: number, poll: boolean) {
+    quiz.questions[n].poll = poll
+    if (poll) quiz.questions[n].correct = []
+  }
+
+  function yesNo(n: number) {
+    resize(n, 2)
+    quiz.questions[n].options = ['Yes', 'No']
+    quiz.questions[n].correct = []
+  }
+
   function moveUp(n: number) {
     const list = quiz.questions
     ;[list[n - 1], list[n]] = [list[n], list[n - 1]]
@@ -54,15 +71,34 @@
     <legend>Question {n + 1}</legend>
     <input bind:value={q.text} maxlength="300" placeholder="Question" aria-label="Question" />
 
-    <p>Tick every correct answer.</p>
+    <label>
+      Type
+      <select value={q.poll ? 'poll' : 'scored'} onchange={(e) => setPoll(n, e.currentTarget.value === 'poll')}>
+        <option value="scored">Scored question</option>
+        <option value="poll">Audience vote</option>
+      </select>
+    </label>
+    <label>
+      Answers
+      <select value={q.options.length} onchange={(e) => resize(n, Number(e.currentTarget.value))}>
+        <option value={2}>2</option>
+        <option value={3}>3</option>
+        <option value={4}>4</option>
+      </select>
+    </label>
+    <button onclick={() => yesNo(n)}>Use Yes / No</button>
+
+    <p>{q.poll ? 'Players pick one. Nothing is scored.' : 'Tick every correct answer.'}</p>
     {#each q.options as _, i}
       <div class="answer">
-        <input
-          type="checkbox"
-          checked={q.correct.includes(i)}
-          onchange={() => toggle(n, i)}
-          aria-label="Answer {i + 1} is correct"
-        />
+        {#if !q.poll}
+          <input
+            type="checkbox"
+            checked={q.correct.includes(i)}
+            onchange={() => toggle(n, i)}
+            aria-label="Answer {i + 1} is correct"
+          />
+        {/if}
         <input bind:value={q.options[i]} maxlength="300" placeholder="Answer {i + 1}" aria-label="Answer {i + 1}" />
       </div>
     {/each}
