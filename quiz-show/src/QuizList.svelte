@@ -1,7 +1,11 @@
 <script lang="ts">
   import QuizEditor from './QuizEditor.svelte'
   import type { Quiz } from '../shared/quiz'
-  let { email, load }: { email: string; load: (id: string) => void } = $props()
+  let {
+    email,
+    load,
+    rehearse,
+  }: { email: string; load: (id: string) => void; rehearse: (id: string) => void } = $props()
 
   let quizzes = $state<{ id: string; title: string; lastEdited: string | null; createdAt: number }[]>([])
   let error = $state('')
@@ -34,6 +38,10 @@
     await refresh()
     return ''
   }
+
+  // DD/MM/YY
+  const formatDate = (value: string | number) =>
+    new Date(value).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: '2-digit' })
 
   const api = (path = '', init?: RequestInit) =>
     fetch(`/api/quizzes${path}?email=${encodeURIComponent(email)}`, init)
@@ -84,10 +92,11 @@
   <details>
     <summary>
       {quiz.title} ⋯
-      <small>Last edited {new Date(quiz.lastEdited ?? quiz.createdAt).toLocaleString()}</small>
+      <small>Last edited {formatDate(quiz.lastEdited ?? quiz.createdAt)}</small>
     </summary>
     <button onclick={() => load(quiz.id)}>Load</button>
     <button onclick={() => edit(quiz.id)}>Edit</button>
+    <button onclick={() => rehearse(quiz.id)}>Rehearse</button>
     <button onclick={() => download(quiz.id, quiz.title)}>Download</button>
     <button onclick={() => remove(quiz.id, quiz.title)}>Delete</button>
   </details>

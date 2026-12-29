@@ -1,15 +1,25 @@
 /// <reference path="../worker-configuration.d.ts" />
 import { DurableObject } from 'cloudflare:workers'
 import { parseQuiz, type Quiz } from '../shared/quiz'
-import type { ClientMessage, GameState, Phase, Role } from '../shared/types'
+import type { ClientMessage, GameState, LeaderboardEntry, Phase, Role } from '../shared/types'
 
-type User = { email: string; role: Role }
+// rehearsal is set only for the showrunner's private practice room
+type User = { email: string; role: Role; rehearsal?: { quizId: string; run: string } }
 type Answer = { picks: number[]; ms: number }
 type Game = { phase: Phase; index: number; startedAt: number }
 
 export class GameRoom extends DurableObject<Env> {
   async fetch(request: Request) {
     const user: User = JSON.parse(request.headers.get('x-user')!)
+
+    // A new rehearsal starts clean. Reconnecting to the same one keeps its progress.
+    const rehearsal = user.rehearsal
+    if (rehearsal && (await this.ctx.storage.get('run')) !== rehearsal.run) {
+      await this.ctx.storage.deleteAlarm()
+      await this.ctx.storage.deleteAll()
+      await this.loadQuiz(rehearsal.quizId)
+      await this.ctx.storage.put('run', rehearsal.run)
+    }
 
     // One active connection per account
     for (const old of this.ctx.getWebSockets(user.email)) old.close(4000, 'Opened elsewhere')
@@ -35,10 +45,7 @@ export class GameRoom extends DurableObject<Env> {
 
     // Loading copies the quiz, so later edits can't change a running show
     if (msg.type === 'load' && user.role === 'host' && game.phase === 'lobby') {
-      const row = await this.env.DB.prepare('SELECT data FROM quizzes WHERE id = ?')
-        .bind(String(msg.quizId))
-        .first<{ data: string }>()
-      if (row) await this.ctx.storage.put('quiz', JSON.parse(row.data))
+      await this.loadQuiz(String(msg.quizId))
       await this.broadcast()
     }
 
@@ -53,14 +60,16 @@ export class GameRoom extends DurableObject<Env> {
       } else if (msg.action === 'reveal' && game.phase === 'locked') {
         await this.ctx.storage.put('game', { ...game, phase: 'reveal' })
       } else if (msg.action === 'reset') {
+        const run = await this.ctx.storage.get('run')
         await this.ctx.storage.deleteAlarm()
         await this.ctx.storage.deleteAll()
+        if (run) await this.ctx.storage.put('run', run)
         if (quiz) await this.ctx.storage.put('quiz', quiz)
       }
       await this.broadcast()
     }
 
-    if (msg.type === 'answer' && user.role === 'player') {
+    if (msg.type === 'answer' && (user.role === 'player' || user.rehearsal)) {
       const ms = Date.now() - game.startedAt
       if (game.phase !== 'question' || !question || ms > question.durationSeconds * 1000) return
       if (!Array.isArray(msg.picks)) return
@@ -83,6 +92,39 @@ export class GameRoom extends DurableObject<Env> {
     if ((await this.game()).phase !== 'question') return
     await this.lock()
     await this.broadcast()
+  }
+
+  // Most correct answers first, then lowest total time on those answers
+  private async leaderboard(quiz: Quiz): Promise<LeaderboardEntry[]> {
+    const answers = await this.ctx.storage.list<Answer>({ prefix: 'answer:' })
+    const scores = new Map<string, { correct: number; ms: number }>()
+
+    for (const [key, answer] of answers) {
+      const [, index, ...rest] = key.split(':')
+      const question = quiz.questions[Number(index)]
+      const right =
+        !!question &&
+        !question.poll &&
+        answer.picks.length === question.correct.length &&
+        answer.picks.every((i) => question.correct.includes(i))
+      if (!right) continue
+      const email = rest.join(':')
+      const score = scores.get(email) ?? { correct: 0, ms: 0 }
+      scores.set(email, { correct: score.correct + 1, ms: score.ms + answer.ms })
+    }
+
+    // Placeholder username. Replace with the one from the account panel.
+    return [...scores]
+      .map(([email, score]) => ({ username: email.split('@')[0], ...score }))
+      .sort((a, b) => b.correct - a.correct || a.ms - b.ms)
+      .slice(0, 10)
+  }
+
+  private async loadQuiz(id: string) {
+    const row = await this.env.DB.prepare('SELECT data FROM quizzes WHERE id = ?')
+      .bind(id)
+      .first<{ data: string }>()
+    if (row) await this.ctx.storage.put('quiz', JSON.parse(row.data))
   }
 
   private async ask(quiz: Quiz, index: number) {
@@ -109,11 +151,14 @@ export class GameRoom extends DurableObject<Env> {
       .getWebSockets()
       .filter((s) => s !== leaving && s.readyState === WebSocket.OPEN)
     const users = sockets.map((s) => s.deserializeAttachment() as User)
-    const players = new Set(users.filter((u) => u.role === 'player').map((u) => u.email)).size
+    const players = new Set(users.filter((u) => u.role === 'player' || u.rehearsal).map((u) => u.email)).size
     const reveal = game.phase === 'reveal'
     const counts = question?.options.map(
       (_, i) => [...answers.values()].filter((a) => a.picks.includes(i)).length,
     )
+
+    const leaderboard =
+      game.phase === 'ended' && quiz ? await this.leaderboard(quiz) : undefined
 
     sockets.forEach((socket, n) => {
       const state: GameState = {
@@ -136,6 +181,7 @@ export class GameRoom extends DurableObject<Env> {
         mine: answers.get(`answer:${game.index}:${users[n].email}`),
         correct: reveal ? question?.correct : undefined,
         counts: reveal ? counts : undefined,
+        leaderboard: users[n].role === 'host' ? leaderboard : undefined,
       }
       socket.send(JSON.stringify(state))
     })
@@ -206,8 +252,15 @@ export default {
         return new Response('Expected WebSocket', { status: 426 })
       }
       const headers = new Headers(request.headers)
+      let room = 'main'
+      const quizId = url.searchParams.get('rehearse')
+      if (quizId) {
+        if (user.role !== 'host') return new Response('Forbidden', { status: 403 })
+        user.rehearsal = { quizId, run: url.searchParams.get('run') ?? '' }
+        room = `rehearsal:${user.email}`
+      }
       headers.set('x-user', JSON.stringify(user))
-      return env.GAME_ROOM.getByName('main').fetch(new Request(request, { headers }))
+      return env.GAME_ROOM.getByName(room).fetch(new Request(request, { headers }))
     }
 
     const match = url.pathname.match(/^\/api\/quizzes(?:\/([\w-]+))?$/)

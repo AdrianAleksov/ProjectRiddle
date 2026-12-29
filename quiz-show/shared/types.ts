@@ -7,6 +7,12 @@ export type ClientMessage =
   | { type: 'load'; quizId: string }
   | { type: 'answer'; picks: number[] }
 
+export interface LeaderboardEntry {
+  username: string
+  correct: number
+  ms: number // total time on correct answers
+}
+
 export interface GameState {
   type: 'state'
   role: Role
@@ -21,4 +27,5 @@ export interface GameState {
   mine?: { picks: number[]; ms: number }
   correct?: number[] // sent only at reveal
   counts?: number[] // sent only at reveal
+  leaderboard?: LeaderboardEntry[] // top 10, sent only to the showrunner at the end
 }
