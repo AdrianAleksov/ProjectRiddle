@@ -1,22 +1,45 @@
 /// <reference path="../worker-configuration.d.ts" />
 import { DurableObject } from 'cloudflare:workers'
 import { parseQuiz, type Quiz } from '../shared/quiz'
-import type { ClientMessage, GameState, LeaderboardEntry, Phase, Role } from '../shared/types'
+import type { ClientMessage, GameState, LeaderboardEntry, Phase, Role, ServerMessage } from '../shared/types'
 
 // rehearsal is set only for the showrunner's private practice room
+// rehearsal is set only for the showrunner's private practice room
 type User = { email: string; role: Role; rehearsal?: { quizId: string; run: string } }
-type Answer = { picks: number[]; ms: number }
-type Game = { phase: Phase; index: number; startedAt: number }
+type Result = LeaderboardEntry & { account_id: string }
+const KEEP_MS = 5 * 24 * 60 * 60 * 1000 // how long live answers are kept
+const DAY_MS = 24 * 60 * 60 * 1000
+
+type Game = {
+  phase: Phase
+  index: number
+  startedAt: number
+  counts?: number[] // computed once, at reveal
+  results?: Result[] // top 10, computed once at Finish
+  shown?: boolean // true once the showrunner starts the leaderboard
+}
+type AnswerRow = { account_id: string; choice: number; ms: number }
+
+// Picks are stored as bits, so [0, 2] is 0b101
+const toMask = (picks: number[]) => picks.reduce((mask, i) => mask | (1 << i), 0)
+const toPicks = (mask: number) => [0, 1, 2, 3].filter((i) => mask & (1 << i))
 
 export class GameRoom extends DurableObject<Env> {
+  private answered: number | null = null // kept in memory to avoid re-counting rows
+  private countPending = false
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env)
+    this.createTables()
+  }
+
   async fetch(request: Request) {
     const user: User = JSON.parse(request.headers.get('x-user')!)
 
     // A new rehearsal starts clean. Reconnecting to the same one keeps its progress.
     const rehearsal = user.rehearsal
     if (rehearsal && (await this.ctx.storage.get('run')) !== rehearsal.run) {
-      await this.ctx.storage.deleteAlarm()
-      await this.ctx.storage.deleteAll()
+      await this.newRound()
       await this.loadQuiz(rehearsal.quizId)
       await this.ctx.storage.put('run', rehearsal.run)
     }
@@ -27,7 +50,8 @@ export class GameRoom extends DurableObject<Env> {
     const [client, server] = Object.values(new WebSocketPair())
     this.ctx.acceptWebSocket(server, [user.email])
     server.serializeAttachment(user)
-    await this.broadcast()
+    await this.sendState([server]) // full state only to the newcomer
+    this.scheduleCount()
     return new Response(null, { status: 101, webSocket: client })
   }
 
@@ -43,130 +67,270 @@ export class GameRoom extends DurableObject<Env> {
     const quiz = await this.ctx.storage.get<Quiz>('quiz')
     const question = quiz?.questions[game.index]
 
-    // Loading copies the quiz, so later edits can't change a running show
-    if (msg.type === 'load' && user.role === 'host' && game.phase === 'lobby') {
-      await this.loadQuiz(String(msg.quizId))
-      await this.broadcast()
-    }
-
-    if (msg.type === 'host' && user.role === 'host') {
-      if (msg.action === 'start' && game.phase === 'lobby' && quiz) {
-        await this.ask(quiz, 0)
-      } else if (msg.action === 'next' && game.phase === 'reveal' && quiz) {
-        if (game.index + 1 < quiz.questions.length) await this.ask(quiz, game.index + 1)
-        else await this.ctx.storage.put('game', { ...game, phase: 'ended' })
-      } else if (msg.action === 'lock' && game.phase === 'question') {
-        await this.lock()
-      } else if (msg.action === 'reveal' && game.phase === 'locked') {
-        await this.ctx.storage.put('game', { ...game, phase: 'reveal' })
-      } else if (msg.action === 'reset') {
-        const run = await this.ctx.storage.get('run')
-        await this.ctx.storage.deleteAlarm()
-        await this.ctx.storage.deleteAll()
-        if (run) await this.ctx.storage.put('run', run)
-        if (quiz) await this.ctx.storage.put('quiz', quiz)
-      }
-      await this.broadcast()
-    }
-
     if (msg.type === 'answer' && (user.role === 'player' || user.rehearsal)) {
-      const ms = Date.now() - game.startedAt
-      if (game.phase !== 'question' || !question || ms > question.durationSeconds * 1000) return
+      const now = Date.now()
+      // The server alone decides whether the question is still open
+      if (game.phase !== 'question' || !question) return
+      if (now > game.startedAt + question.durationSeconds * 1000) return
       if (!Array.isArray(msg.picks)) return
       const picks = [...new Set(msg.picks)].filter(
         (i) => Number.isInteger(i) && i >= 0 && i < question.options.length,
       )
-      const key = `answer:${game.index}:${user.email}`
-      if (!picks.length || (question.poll && picks.length !== 1) || (await this.ctx.storage.get(key))) return
-      await this.ctx.storage.put(key, { picks, ms })
-      await this.broadcast()
+      if (!picks.length || (question.poll && picks.length !== 1)) return
+
+      // One statement. A second submit changes nothing and writes nothing.
+      const inserted = this.ctx.storage.sql
+        .exec(
+          `INSERT INTO round_answers (run_id, question_id, account_id, choice, ms, submitted_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT (run_id, question_id, account_id) DO NOTHING
+           RETURNING choice`,
+          await this.runId(), game.index, user.email, toMask(picks), now - game.startedAt, now,
+        )
+        .toArray()
+      if (inserted.length && this.answered !== null) this.answered++
+      await this.sendState([ws])
+      this.scheduleCount()
+      return
     }
+
+    if (user.role !== 'host') return
+
+    // Loading copies the quiz, so later edits can't change a running show
+    if (msg.type === 'load' && game.phase === 'lobby') {
+      await this.loadQuiz(String(msg.quizId))
+    } else if (msg.type !== 'host') {
+      return
+    } else if (msg.action === 'start' && game.phase === 'lobby' && quiz) {
+      await this.ask(quiz, 0)
+    } else if (msg.action === 'next' && game.phase === 'reveal' && quiz) {
+      if (game.index + 1 < quiz.questions.length) await this.ask(quiz, game.index + 1)
+      else {
+        const results = await this.results(quiz)
+        // Saved first: if this fails, the showrunner can press Finish again
+        if (!user.rehearsal) await this.record(quiz, results)
+        await this.save({ ...game, phase: 'ended', counts: undefined, results })
+      }
+    } else if (msg.action === 'lock' && game.phase === 'question') {
+      await this.lock()
+    } else if (msg.action === 'reveal' && game.phase === 'locked' && question) {
+      await this.save({ ...game, phase: 'reveal', counts: await this.countPicks(game.index, question.options.length) })
+    } else if (msg.action === 'showBoard' && game.phase === 'ended') {
+      await this.save({ ...game, shown: true })
+    } else if (msg.action === 'hideBoard' && game.shown) {
+      await this.save({ ...game, shown: false })
+    } else if (msg.action === 'reset') {
+      await this.newRound()
+    }
+    await this.sendState(this.ctx.getWebSockets())
   }
 
-  async webSocketClose(ws: WebSocket) {
-    await this.broadcast(ws)
+  async webSocketClose() {
+    this.scheduleCount()
   }
 
-  // Runs when the question timer ends
+  // Used for both the question timer and the delayed cleanup
   async alarm() {
-    if ((await this.game()).phase !== 'question') return
-    await this.lock()
-    await this.broadcast()
-  }
-
-  // Most correct answers first, then lowest total time on those answers
-  private async leaderboard(quiz: Quiz): Promise<LeaderboardEntry[]> {
-    const answers = await this.ctx.storage.list<Answer>({ prefix: 'answer:' })
-    const scores = new Map<string, { correct: number; ms: number }>()
-
-    for (const [key, answer] of answers) {
-      const [, index, ...rest] = key.split(':')
-      const question = quiz.questions[Number(index)]
-      const right =
-        !!question &&
-        !question.poll &&
-        answer.picks.length === question.correct.length &&
-        answer.picks.every((i) => question.correct.includes(i))
-      if (!right) continue
-      const email = rest.join(':')
-      const score = scores.get(email) ?? { correct: 0, ms: 0 }
-      scores.set(email, { correct: score.correct + 1, ms: score.ms + answer.ms })
+    const { phase } = await this.game()
+    if (phase === 'question') {
+      await this.lock()
+      await this.sendState(this.ctx.getWebSockets())
+      return
     }
-
-    // Placeholder username. Replace with the one from the account panel.
-    return [...scores]
-      .map(([email, score]) => ({ username: email.split('@')[0], ...score }))
-      .sort((a, b) => b.correct - a.correct || a.ms - b.ms)
-      .slice(0, 10)
+    if (phase === 'lobby' || phase === 'ended') this.deleteOldRounds()
+    await this.scheduleCleanup()
   }
 
-  private async loadQuiz(id: string) {
-    const row = await this.env.DB.prepare('SELECT data FROM quizzes WHERE id = ?')
-      .bind(id)
-      .first<{ data: string }>()
-    if (row) await this.ctx.storage.put('quiz', JSON.parse(row.data))
+  private createTables() {
+    this.ctx.storage.sql.exec(
+      `CREATE TABLE IF NOT EXISTS round_answers (
+         run_id TEXT NOT NULL,
+         question_id INTEGER NOT NULL,
+         account_id TEXT NOT NULL,
+         choice INTEGER NOT NULL,
+         ms INTEGER NOT NULL,
+         submitted_at INTEGER NOT NULL,
+         PRIMARY KEY (run_id, question_id, account_id)
+       ) WITHOUT ROWID;
+       CREATE TABLE IF NOT EXISTS rounds (run_id TEXT PRIMARY KEY, created_at INTEGER NOT NULL) WITHOUT ROWID;`,
+    )
   }
 
-  private async ask(quiz: Quiz, index: number) {
-    const startedAt = Date.now()
-    await this.ctx.storage.put('game', { phase: 'question', index, startedAt })
-    await this.ctx.storage.setAlarm(startedAt + quiz.questions[index].durationSeconds * 1000)
+  // Starts over without deleting rows. Old answers are removed later.
+  private async newRound() {
+    await this.ctx.storage.delete(['game', 'runId'])
+    this.answered = null
+    await this.scheduleCleanup()
+  }
+
+  private async runId() {
+    return (await this.ctx.storage.get<string>('runId')) ?? ''
+  }
+
+  private async scheduleCleanup() {
+    const { oldest } = this.ctx.storage.sql
+      .exec<{ oldest: number | null }>('SELECT MIN(created_at) AS oldest FROM rounds')
+      .one()
+    if (oldest === null) await this.ctx.storage.deleteAlarm()
+    else await this.ctx.storage.setAlarm(Math.max(oldest + KEEP_MS, Date.now() + DAY_MS))
+  }
+
+  private deleteOldRounds() {
+    const sql = this.ctx.storage.sql
+    const before = Date.now() - KEEP_MS
+    sql.exec('DELETE FROM round_answers WHERE run_id IN (SELECT run_id FROM rounds WHERE created_at <= ?)', before)
+    sql.exec('DELETE FROM rounds WHERE created_at <= ?', before)
   }
 
   private async game(): Promise<Game> {
     return (await this.ctx.storage.get<Game>('game')) ?? { phase: 'lobby', index: 0, startedAt: 0 }
   }
 
-  private async lock() {
-    await this.ctx.storage.put('game', { ...(await this.game()), phase: 'locked' })
-    await this.ctx.storage.deleteAlarm()
+  private save(game: Game) {
+    return this.ctx.storage.put('game', game)
   }
 
-  private async broadcast(leaving?: WebSocket) {
+  private async ask(quiz: Quiz, index: number) {
+    const startedAt = Date.now()
+    this.answered = 0
+    if (index === 0) {
+      const runId = crypto.randomUUID()
+      await this.ctx.storage.put('runId', runId)
+      this.ctx.storage.sql.exec('INSERT INTO rounds (run_id, created_at) VALUES (?, ?)', runId, startedAt)
+    }
+    await this.save({ phase: 'question', index, startedAt })
+    await this.ctx.storage.setAlarm(startedAt + quiz.questions[index].durationSeconds * 1000)
+  }
+
+  private async lock() {
+    await this.save({ ...(await this.game()), phase: 'locked' })
+    await this.scheduleCleanup()
+  }
+
+  private async loadQuiz(id: string) {
+    const row = await this.env.DB.prepare('SELECT data FROM quizzes WHERE id = ?')
+      .bind(id)
+      .first<{ data: string }>()
+    if (row) await this.ctx.storage.put({ quiz: JSON.parse(row.data), quizId: id })
+  }
+
+  private async countPicks(index: number, options: number) {
+    const counts: number[] = Array(options).fill(0)
+    const rows = this.ctx.storage.sql.exec<{ choice: number; n: number }>(
+      'SELECT choice, COUNT(*) AS n FROM round_answers WHERE run_id = ? AND question_id = ? GROUP BY choice',
+      await this.runId(),
+      index,
+    )
+    for (const { choice, n } of rows) for (const i of toPicks(choice)) counts[i] += n
+    return counts
+  }
+
+  // Most correct answers first, then lowest total time on those answers
+  private async results(quiz: Quiz): Promise<Result[]> {
+    // Only server-computed integers go into this list
+    const key = quiz.questions
+      .map((q, i) => (q.poll ? '' : `(${i}, ${toMask(q.correct)})`))
+      .filter(Boolean)
+      .join(', ')
+    if (!key) return []
+
+    return this.ctx.storage.sql
+      .exec<{ account_id: string; correct: number; ms: number }>(
+        `WITH answer_key(question_id, choice) AS (VALUES ${key})
+         SELECT account_id, COUNT(*) AS correct, SUM(ms) AS ms
+         FROM round_answers JOIN answer_key USING (question_id, choice)
+         WHERE run_id = ?
+         GROUP BY account_id ORDER BY correct DESC, ms LIMIT 10`,
+        await this.runId(),
+      )
+      .toArray()
+      // Placeholder username. Replace with the one from the account panel.
+      .map((r) => ({ ...r, username: r.account_id.split('@')[0] }))
+  }
+
+  // Permanent history. Only live shows reach this.
+  private async record(quiz: Quiz, results: Result[]) {
+    const showId = await this.runId()
+    const quizId = (await this.ctx.storage.get<string>('quizId')) ?? ''
+    const winner = this.env.DB.prepare(
+      `INSERT OR IGNORE INTO winners (show_id, account_id, username, place, correct, ms)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    )
+    await this.env.DB.batch([
+      this.env.DB.prepare(
+        'INSERT OR IGNORE INTO shows (id, quiz_id, quiz_title, completed_at) VALUES (?, ?, ?, ?)',
+      ).bind(showId, quizId, quiz.title, Date.now()),
+      ...results.map((r, i) => winner.bind(showId, r.account_id, r.username, i + 1, r.correct, r.ms)),
+    ])
+  }
+
+  private openSockets() {
+    return this.ctx.getWebSockets().filter((s) => s.readyState === WebSocket.OPEN)
+  }
+
+  private counts() {
+    const users = this.openSockets().map((s) => s.deserializeAttachment() as User)
+    return new Set(users.filter((u) => u.role === 'player' || u.rehearsal).map((u) => u.email)).size
+  }
+
+  private async answeredCount() {
+    this.answered ??= this.ctx.storage.sql
+      .exec<{ n: number }>(
+        'SELECT COUNT(*) AS n FROM round_answers WHERE run_id = ? AND question_id = ?',
+        await this.runId(),
+        (await this.game()).index,
+      )
+      .one().n
+    return this.answered
+  }
+
+  // Groups many joins and answers into one small update every half second
+  private scheduleCount() {
+    if (this.countPending) return
+    this.countPending = true
+    setTimeout(async () => {
+      this.countPending = false
+      const update: ServerMessage = {
+        type: 'count',
+        players: this.counts(),
+        answered: await this.answeredCount(),
+      }
+      for (const socket of this.openSockets()) socket.send(JSON.stringify(update))
+    }, 500)
+  }
+
+  private async sendState(targets: WebSocket[]) {
     const game = await this.game()
-    const answers = await this.ctx.storage.list<Answer>({ prefix: `answer:${game.index}:` })
     const quiz = await this.ctx.storage.get<Quiz>('quiz')
     const question = quiz?.questions[game.index]
-    const sockets = this.ctx
-      .getWebSockets()
-      .filter((s) => s !== leaving && s.readyState === WebSocket.OPEN)
-    const users = sockets.map((s) => s.deserializeAttachment() as User)
-    const players = new Set(users.filter((u) => u.role === 'player' || u.rehearsal).map((u) => u.email)).size
-    const reveal = game.phase === 'reveal'
-    const counts = question?.options.map(
-      (_, i) => [...answers.values()].filter((a) => a.picks.includes(i)).length,
+    const sockets = targets.filter((s) => s.readyState === WebSocket.OPEN)
+    const players = this.counts()
+    const answered = await this.answeredCount()
+
+    // One socket needs one row. A phase change reads the question's rows once.
+    const sql = 'SELECT account_id, choice, ms FROM round_answers WHERE run_id = ? AND question_id = ?'
+    const runId = await this.runId()
+    const rows =
+      sockets.length === 1
+        ? this.ctx.storage.sql.exec<AnswerRow>(
+            `${sql} AND account_id = ?`,
+            runId,
+            game.index,
+            (sockets[0].deserializeAttachment() as User).email,
+          )
+        : this.ctx.storage.sql.exec<AnswerRow>(sql, runId, game.index)
+    const mine = new Map(
+      rows.toArray().map((r) => [r.account_id, { picks: toPicks(r.choice), ms: r.ms }]),
     )
 
-    const leaderboard =
-      game.phase === 'ended' && quiz ? await this.leaderboard(quiz) : undefined
-
-    sockets.forEach((socket, n) => {
+    for (const socket of sockets) {
+      const user = socket.deserializeAttachment() as User
       const state: GameState = {
         type: 'state',
-        role: users[n].role,
+        role: user.role,
         phase: game.phase,
         players,
-        answered: answers.size,
+        answered,
         quizTitle: quiz?.title,
         index: game.index,
         total: quiz?.questions.length ?? 0,
@@ -178,13 +342,16 @@ export class GameRoom extends DurableObject<Env> {
           game.phase === 'question' && question
             ? Math.max(0, game.startedAt + question.durationSeconds * 1000 - Date.now())
             : 0,
-        mine: answers.get(`answer:${game.index}:${users[n].email}`),
-        correct: reveal ? question?.correct : undefined,
-        counts: reveal ? counts : undefined,
-        leaderboard: users[n].role === 'host' ? leaderboard : undefined,
+        mine: mine.get(user.email),
+        correct: game.phase === 'reveal' ? question?.correct : undefined,
+        counts: game.phase === 'reveal' ? game.counts : undefined,
+        // Emails stay on the server
+        leaderboard: game.shown
+          ? game.results?.map(({ username, correct, ms }) => ({ username, correct, ms }))
+          : undefined,
       }
       socket.send(JSON.stringify(state))
-    })
+    }
   }
 }
 
@@ -196,10 +363,23 @@ function getUser(url: URL, env: Env): User | null {
   return { email, role: admins.includes(email) ? 'host' : 'player' }
 }
 
-async function quizApi(request: Request, env: Env, id?: string) {
+async function quizApi(request: Request, env: Env, id?: string, history?: boolean) {
+  if (history) {
+    if (request.method !== 'GET') return new Response('Not allowed', { status: 405 })
+    const { results } = await env.DB.prepare(
+      `SELECT shows.id AS showId, quiz_title AS title, completed_at AS completedAt,
+              place, username, account_id AS email, correct, ms
+       FROM shows LEFT JOIN winners ON winners.show_id = shows.id
+       WHERE quiz_id = ? ORDER BY completed_at DESC, place`,
+    )
+      .bind(id)
+      .all()
+    return Response.json(results)
+  }
   if (request.method === 'GET' && !id) {
     const { results } = await env.DB.prepare(
-      `SELECT id, title, json_extract(data, '$.lastEdited') AS lastEdited, created_at AS createdAt
+      `SELECT id, title, json_extract(data, '$.lastEdited') AS lastEdited, created_at AS createdAt,
+         (SELECT MAX(completed_at) FROM shows WHERE quiz_id = quizzes.id) AS completedAt
        FROM quizzes ORDER BY created_at DESC`,
     ).all()
     return Response.json(results)
@@ -227,10 +407,17 @@ async function quizApi(request: Request, env: Env, id?: string) {
     return new Response(null, { status: 201 })
   }
   if (request.method === 'GET') {
-    const row = await env.DB.prepare('SELECT data FROM quizzes WHERE id = ?')
+    // completedAt is added from the show history, so it can't be edited or faked
+    const row = await env.DB.prepare(
+      `SELECT data, (SELECT MAX(completed_at) FROM shows WHERE quiz_id = quizzes.id) AS completedAt
+       FROM quizzes WHERE id = ?`,
+    )
       .bind(id)
-      .first<{ data: string }>()
-    return row ? new Response(row.data) : new Response('Not found', { status: 404 })
+      .first<{ data: string; completedAt: number | null }>()
+    if (!row) return new Response('Not found', { status: 404 })
+    const quiz = JSON.parse(row.data)
+    if (row.completedAt) quiz.completedAt = new Date(row.completedAt).toISOString()
+    return Response.json(quiz)
   }
   if (request.method === 'DELETE' && id) {
     await env.DB.prepare('DELETE FROM quizzes WHERE id = ?').bind(id).run()
@@ -263,8 +450,8 @@ export default {
       return env.GAME_ROOM.getByName(room).fetch(new Request(request, { headers }))
     }
 
-    const match = url.pathname.match(/^\/api\/quizzes(?:\/([\w-]+))?$/)
-    if (match && user.role === 'host') return quizApi(request, env, match[1])
+    const match = url.pathname.match(/^\/api\/quizzes(?:\/([\w-]+)(\/history)?)?$/)
+    if (match && user.role === 'host') return quizApi(request, env, match[1], !!match[2])
 
     return new Response('Not found', { status: 404 })
   },

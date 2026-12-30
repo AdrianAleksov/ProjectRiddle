@@ -7,8 +7,26 @@
     rehearse,
   }: { email: string; load: (id: string) => void; rehearse: (id: string) => void } = $props()
 
-  let quizzes = $state<{ id: string; title: string; lastEdited: string | null; createdAt: number }[]>([])
+  let quizzes = $state<{ id: string; title: string; lastEdited: string | null; createdAt: number; completedAt: number | null }[]>([])
   let error = $state('')
+  type HistoryRow = {
+    showId: string
+    completedAt: number
+    place: number | null
+    username: string
+    email: string
+    correct: number
+    ms: number
+  }
+  let history = $state<{ id: string; rows: HistoryRow[] } | null>(null)
+
+  async function showHistory(id: string) {
+    if (history?.id === id) return void (history = null)
+    const res = await api(`/${id}/history`)
+    if (res.ok) history = { id, rows: await res.json() }
+    else error = 'Could not load the history.'
+  }
+
   let editing = $state<{ id?: string; quiz: Quiz } | null>(null)
 
   function create() {
@@ -92,13 +110,26 @@
   <details>
     <summary>
       {quiz.title} ⋯
-      <small>Last edited {formatDate(quiz.lastEdited ?? quiz.createdAt)}</small>
+      <small>Last edited {formatDate(quiz.lastEdited ?? quiz.createdAt)}{#if quiz.completedAt}· Played {formatDate(quiz.completedAt)}{/if}</small>
     </summary>
     <button onclick={() => load(quiz.id)}>Load</button>
     <button onclick={() => edit(quiz.id)}>Edit</button>
     <button onclick={() => rehearse(quiz.id)}>Rehearse</button>
     <button onclick={() => download(quiz.id, quiz.title)}>Download</button>
     <button onclick={() => remove(quiz.id, quiz.title)}>Delete</button>
+    {#if quiz.completedAt}<button onclick={() => showHistory(quiz.id)}>History</button>{/if}
+    {#if history?.id === quiz.id}
+      {#each history.rows as row, i}
+        {#if row.showId !== history.rows[i - 1]?.showId}
+          <h3>Show on {formatDate(row.completedAt)}</h3>
+        {/if}
+        {#if row.place}
+          <p>{row.place}. {row.username} ({row.email}): {row.correct} correct, {(row.ms / 1000).toFixed(3)} s</p>
+        {:else}
+          <p>No winners</p>
+        {/if}
+      {/each}
+    {/if}
   </details>
 {:else}
   <p>No quizzes yet. Create or import one.</p>

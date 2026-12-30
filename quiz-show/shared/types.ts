@@ -1,6 +1,6 @@
 export type Phase = 'lobby' | 'question' | 'locked' | 'reveal' | 'ended'
 export type Role = 'host' | 'player'
-export type HostAction = 'start' | 'lock' | 'reveal' | 'next' | 'reset'
+export type HostAction = 'start' | 'lock' | 'reveal' | 'next' | 'reset' | 'showBoard' | 'hideBoard'
 
 export type ClientMessage =
   | { type: 'host'; action: HostAction }
@@ -27,5 +27,8 @@ export interface GameState {
   mine?: { picks: number[]; ms: number }
   correct?: number[] // sent only at reveal
   counts?: number[] // sent only at reveal
-  leaderboard?: LeaderboardEntry[] // top 10, sent only to the showrunner at the end
+  leaderboard?: LeaderboardEntry[] // top 10, sent once the showrunner starts it
 }
+
+export type CountUpdate = { type: 'count'; players: number; answered: number }
+export type ServerMessage = GameState | CountUpdate

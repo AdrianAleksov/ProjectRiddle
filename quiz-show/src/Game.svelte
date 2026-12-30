@@ -2,7 +2,7 @@
   import { onDestroy } from 'svelte'
   import Leaderboard from './Leaderboard.svelte'
   import QuizList from './QuizList.svelte'
-  import type { ClientMessage, GameState, HostAction } from '../shared/types'
+  import type { ClientMessage, GameState, HostAction, ServerMessage } from '../shared/types'
 
   let {
     email,
@@ -39,7 +39,12 @@
     socket = new WebSocket(`${protocol}://${location.host}/api/ws?${query}`)
     socket.onopen = () => (online = true)
     socket.onmessage = (event) => {
-      game = JSON.parse(event.data) as GameState
+      const message = JSON.parse(event.data) as ServerMessage
+      if (message.type === 'count') {
+        if (game) Object.assign(game, { players: message.players, answered: message.answered })
+        return
+      }
+      game = message
       endsAt = performance.now() + game.remainingMs
       secondsLeft = Math.ceil(game.remainingMs / 1000)
       if (game.mine) picks = game.mine.picks
@@ -111,9 +116,9 @@
 
   {#if game.phase === 'ended'}
     <h1>Quiz finished</h1>
-    {#if game.leaderboard}
-      <button onclick={() => (cleanFeed = true)}>Show leaderboard (clean feed)</button>
-      <p>Click or tap twice to return.</p>
+    {#if isHost}
+      <button onclick={() => (cleanFeed = true)}>Open clean feed</button>
+      <p>Click once to start the leaderboard, twice quickly to end it.</p>
     {/if}
   {:else if !game.question}
     <h1>Waiting for the host</h1>
@@ -149,8 +154,19 @@
   {/if}
 {/if}
 
-{#if cleanFeed && game?.leaderboard}
-  <Leaderboard entries={game.leaderboard} close={() => (cleanFeed = false)} />
+{#if game?.phase === 'ended'}
+  {#if game.role !== 'host'}
+    {#if game.leaderboard}<Leaderboard entries={game.leaderboard} />{/if}
+  {:else if cleanFeed}
+    <Leaderboard
+      entries={game.leaderboard}
+      start={() => host('showBoard')}
+      close={() => {
+        host('hideBoard')
+        cleanFeed = false
+      }}
+    />
+  {/if}
 {/if}
 
 <style>

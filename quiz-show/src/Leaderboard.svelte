@@ -2,36 +2,42 @@
   import { onDestroy, onMount } from 'svelte'
   import type { LeaderboardEntry } from '../shared/types'
 
-  let { entries, close }: { entries: LeaderboardEntry[]; close: () => void } = $props()
+  // Players get no start or close: the showrunner controls their screen
+  let {
+    entries,
+    start,
+    close,
+  }: { entries?: LeaderboardEntry[]; start?: () => void; close?: () => void } = $props()
 
   let lastClick = -Infinity
 
-  // Closes only on two clicks or taps within 600 ms
   function click() {
+    if (!close) return
     const now = performance.now()
-    if (now - lastClick < 600) close()
+    if (now - lastClick < 600) return close() // two quick clicks end it
     lastClick = now
+    if (!entries) start?.()
   }
 
   onMount(() => {
-    // Hides the browser bars where supported (not on iPhone)
-    document.documentElement.requestFullscreen?.().catch(() => {})
+    // Hides the browser bars on the showrunner's screen, where supported
+    if (close) document.documentElement.requestFullscreen?.().catch(() => {})
   })
   onDestroy(() => {
-    if (document.fullscreenElement) document.exitFullscreen()
+    if (close && document.fullscreenElement) document.exitFullscreen()
   })
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-<div class="feed" onclick={click}>
+<div class="feed" class:host={close} onclick={click}>
   <h1>Leaderboard</h1>
-  {#if !entries.length}
+  {#if entries && !entries.length}
     <p>No correct answers</p>
   {/if}
   <ol>
-    {#each entries as entry, i}
+    {#each entries ?? [] as entry, i}
       <!-- Last place appears first, the winner last -->
-      <li class:podium={i < 3} style="animation-delay: {0.5 + (entries.length - 1 - i) * 0.9}s">
+      <li class:podium={i < 3} style="animation-delay: {0.5 + ((entries?.length ?? 0) - 1 - i) * 0.9}s">
         <span>{i + 1}</span>
         <span class="name">{entry.username}</span>
         <span>{entry.correct} correct</span>
@@ -53,11 +59,11 @@
     justify-content: center;
     background: #171433;
     color: white;
-    cursor: none;
     user-select: none;
     touch-action: manipulation;
     font-variant-numeric: tabular-nums;
   }
+  .feed.host { cursor: none; }
   h1 { margin: 0 0 3vh; font-size: 6vmin; }
   ol { list-style: none; margin: 0; padding: 0; width: min(90vw, 140vh); }
   li {
@@ -70,7 +76,7 @@
     padding: 0 1em;
     border-radius: 0.8vh;
     background: #2b2659;
-    font-size: 2.8vmin;
+    font-size: max(14px, 2.8vmin);
     opacity: 0;
     animation: enter 0.6s ease-out forwards;
   }
