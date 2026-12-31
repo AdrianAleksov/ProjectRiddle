@@ -22,7 +22,13 @@ export function createConnection(email: string, rehearsal?: Rehearsal) {
     socket.onmessage = (event) => {
       const message = JSON.parse(event.data) as ServerMessage
       if (message.type === 'count') {
-        if (state) Object.assign(state, { players: message.players, answered: message.answered })
+        if (state) {
+          state.players = message.players
+          if (state.index === message.index && state.phase === message.phase) {
+            if (message.answered !== undefined) state.answered = message.answered
+            if (message.counts !== undefined) state.counts = message.counts
+          }
+        }
         return
       }
       state = message

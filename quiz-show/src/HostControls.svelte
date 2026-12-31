@@ -19,6 +19,6 @@
 </div>
 
 <style>
-  .controls { position: sticky; top: 0; padding: 0.5rem 0; background: Canvas; }
-  strong { width: 100%; }
+  .controls { top: 0.75rem; }
+  strong { flex-basis: 100%; }
 </style>

@@ -79,14 +79,14 @@
     <p><a href="/privacy" target="_blank">Privacy policy</a></p>
   {:else if me}
     {#if me.username && !rehearsal}
-      <nav><a href="/game">Game</a> · <a href="/account">My account</a></nav>
+      <nav><a href="/game">Game</a><a href="/account">{me.username}</a></nav>
     {/if}
     {#if route.path === '/account' || !me.username}
       <Account {me} {api} reload={load} {signOut} back={() => go('/game')} />
     {:else if rehearsal}
-      <GameScreen email={devEmail} name={me.username} {rehearsal} exit={() => (rehearsal = null)} />
+      <GameScreen email={devEmail} {rehearsal} exit={() => (rehearsal = null)} />
     {:else}
-      <GameScreen email={devEmail} name={me.username} {rehearse} />
+      <GameScreen email={devEmail} {rehearse} />
     {/if}
   {/if}
 </main>

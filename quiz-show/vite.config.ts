@@ -4,4 +4,7 @@ import { cloudflare } from '@cloudflare/vite-plugin'
 
 export default defineConfig({
   plugins: [svelte(), cloudflare()],
+  server: {
+    host: '0.0.0.0',
+  },
 })

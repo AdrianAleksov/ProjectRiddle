@@ -63,6 +63,7 @@
   }
 </script>
 
+<section class="quiz-editor">
 <h2>Quiz builder</h2>
 <label>Quiz name <input bind:value={quiz.title} maxlength="300" /></label>
 
@@ -104,15 +105,20 @@
     {/each}
 
     <label>Seconds (5 to 120) <input type="number" min="5" max="120" bind:value={q.durationSeconds} /></label>
-    <button onclick={() => moveUp(n)} disabled={n === 0}>Move up</button>
-    <button onclick={() => quiz.questions.splice(n, 1)} disabled={quiz.questions.length === 1}>Remove</button>
+    <div class="question-actions">
+      <button class="secondary" onclick={() => moveUp(n)} disabled={n === 0}>Move up</button>
+      <button class="secondary" onclick={() => quiz.questions.splice(n, 1)} disabled={quiz.questions.length === 1}>Remove</button>
+    </div>
   </fieldset>
 {/each}
 
-<button onclick={addQuestion} disabled={quiz.questions.length >= 100}>Add question</button>
+<div class="editor-actions">
+<button class="secondary" onclick={addQuestion} disabled={quiz.questions.length >= 100}>Add question</button>
 {#if error}<p role="alert">{error}</p>{/if}
 <button onclick={submit} disabled={saving}>Save quiz</button>
-<button onclick={close}>Cancel</button>
+<button class="secondary" onclick={close}>Cancel</button>
+</div>
+</section>
 
 <style>
   fieldset { margin: 1rem 0; }

@@ -9,13 +9,11 @@
 
   let {
     email,
-    name,
     rehearsal,
     rehearse = () => {},
     exit,
   }: {
     email: string
-    name: string
     rehearsal?: Rehearsal
     rehearse?: (quizId: string) => void
     exit?: () => void
@@ -31,9 +29,9 @@
   <p>Connecting…</p>
 {:else if rehearsal}
   <HostControls {live} {exit} />
-  <PlayerView {live} {name} />
+  <PlayerView {live} />
 {:else if live.state.role === 'host'}
   <AdminView {live} {email} {rehearse} />
 {:else}
-  <PlayerView {live} {name} />
+  <PlayerView {live} />
 {/if}

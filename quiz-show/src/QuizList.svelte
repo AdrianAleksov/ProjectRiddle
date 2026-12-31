@@ -9,6 +9,11 @@
 
   let quizzes = $state<{ id: string; title: string; lastEdited: string | null; createdAt: number; completedAt: number | null }[]>([])
   let error = $state('')
+  let importInput = $state<HTMLInputElement | null>(null)
+  let pendingDelete = $state<{ id: string; title: string } | null>(null)
+  let deleteDialog = $state<HTMLDialogElement | null>(null)
+  let deleting = $state(false)
+  let deleteError = $state('')
   type HistoryRow = {
     showId: string
     completedAt: number
@@ -28,6 +33,11 @@
   }
 
   let editing = $state<{ id?: string; quiz: Quiz } | null>(null)
+
+  $effect(() => {
+    if (pendingDelete && deleteDialog && !deleteDialog.open) deleteDialog.showModal()
+    else if (!pendingDelete && deleteDialog?.open) deleteDialog.close()
+  })
 
   function create() {
     editing = {
@@ -89,10 +99,37 @@
     URL.revokeObjectURL(link.href)
   }
 
-  async function remove(id: string, title: string) {
-    if (!confirm(`Delete "${title}"?`)) return
-    await api(`/${id}`, { method: 'DELETE' })
-    await refresh()
+  function remove(id: string, title: string) {
+    pendingDelete = { id, title }
+    deleteError = ''
+  }
+
+  function cancelRemove(event?: Event) {
+    if (deleting) {
+      event?.preventDefault()
+      return
+    }
+    pendingDelete = null
+    deleteError = ''
+  }
+
+  async function confirmRemove() {
+    if (!pendingDelete || deleting) return
+    deleting = true
+    deleteError = ''
+    try {
+      const res = await api(`/${pendingDelete.id}`, { method: 'DELETE' })
+      if (!res.ok) {
+        deleteError = `Could not delete the quiz: ${await res.text()}`
+        return
+      }
+      pendingDelete = null
+      await refresh()
+    } catch (e) {
+      deleteError = `Could not delete the quiz: ${e instanceof Error ? e.message : String(e)}`
+    } finally {
+      deleting = false
+    }
   }
 
   refresh()
@@ -101,37 +138,66 @@
 {#if editing}
   <QuizEditor initial={editing.quiz} {save} cancel={() => (editing = null)} />
 {:else}
-<h2>Saved quizzes</h2>
-<button onclick={create}>New quiz</button>
-<label>Import a quiz file <input type="file" accept=".json" onchange={importFile} /></label>
-{#if error}<p role="alert">{error}</p>{/if}
+<section class="quiz-library">
+  <h2>Saved quizzes</h2>
+  <div class="library-actions">
+    <button onclick={create}>New Quiz</button>
+    <button type="button" class="secondary" onclick={() => importInput?.click()}>Load Quiz</button>
+    <input bind:this={importInput} type="file" accept=".json" hidden onchange={importFile} />
+  </div>
+  {#if error}<p role="alert">{error}</p>{/if}
 
-{#each quizzes as quiz (quiz.id)}
-  <details>
-    <summary>
-      {quiz.title} ⋯
-      <small>Last edited {formatDate(quiz.lastEdited ?? quiz.createdAt)}{#if quiz.completedAt}· Played {formatDate(quiz.completedAt)}{/if}</small>
-    </summary>
-    <button onclick={() => load(quiz.id)}>Load</button>
-    <button onclick={() => edit(quiz.id)}>Edit</button>
-    <button onclick={() => rehearse(quiz.id)}>Rehearse</button>
-    <button onclick={() => download(quiz.id, quiz.title)}>Download</button>
-    <button onclick={() => remove(quiz.id, quiz.title)}>Delete</button>
-    {#if quiz.completedAt}<button onclick={() => showHistory(quiz.id)}>History</button>{/if}
-    {#if history?.id === quiz.id}
-      {#each history.rows as row, i}
-        {#if row.showId !== history.rows[i - 1]?.showId}
-          <h3>Show on {formatDate(row.completedAt)}</h3>
-        {/if}
-        {#if row.place}
-          <p>{row.place}. {row.username} ({row.email}): {row.correct} correct, {(row.ms / 1000).toFixed(3)} s</p>
-        {:else}
-          <p>No winners</p>
-        {/if}
-      {/each}
-    {/if}
-  </details>
-{:else}
-  <p>No quizzes yet. Create or import one.</p>
-{/each}
+  {#each quizzes as quiz (quiz.id)}
+    <details>
+      <summary>
+        {quiz.title}
+        <small>Last edited {formatDate(quiz.lastEdited ?? quiz.createdAt)}{#if quiz.completedAt} · Played {formatDate(quiz.completedAt)}{/if}</small>
+      </summary>
+      <button onclick={() => load(quiz.id)}>Load</button>
+      <button onclick={() => edit(quiz.id)}>Edit</button>
+      <button onclick={() => rehearse(quiz.id)}>Rehearse</button>
+      <button onclick={() => download(quiz.id, quiz.title)}>Download</button>
+      <button onclick={() => remove(quiz.id, quiz.title)}>Delete</button>
+      {#if quiz.completedAt}<button onclick={() => showHistory(quiz.id)}>History</button>{/if}
+      {#if history?.id === quiz.id}
+        <div class="quiz-history">
+          {#each history.rows as row, i}
+            {#if row.showId !== history.rows[i - 1]?.showId}
+              <h3>Show on {formatDate(row.completedAt)}</h3>
+            {/if}
+            {#if row.place}
+              <p>{row.place}. {row.username} ({row.email}): {row.correct} correct, {(row.ms / 1000).toFixed(3)} s</p>
+            {:else}
+              <p>No winners</p>
+            {/if}
+          {/each}
+        </div>
+      {/if}
+    </details>
+  {:else}
+    <p>No quizzes yet. Create or import one.</p>
+  {/each}
+</section>
 {/if}
+
+<dialog
+  bind:this={deleteDialog}
+  class="delete-dialog"
+  aria-labelledby="delete-quiz-title"
+  aria-describedby="delete-quiz-description"
+  oncancel={cancelRemove}
+>
+  {#if pendingDelete}
+    <h2 id="delete-quiz-title">Confirm quiz deletion</h2>
+    <p id="delete-quiz-description">
+      Are you sure you want to delete the <strong>{pendingDelete.title}</strong> quiz? This action cannot be undone!
+    </p>
+    {#if deleteError}<p class="delete-error" role="alert">{deleteError}</p>{/if}
+    <div class="delete-actions">
+      <button class="secondary" onclick={cancelRemove} disabled={deleting}>On second thought</button>
+      <button class="danger" onclick={confirmRemove} disabled={deleting}>
+        {deleting ? 'Deleting…' : 'Yes, annihilate it'}
+      </button>
+    </div>
+  {/if}
+</dialog>

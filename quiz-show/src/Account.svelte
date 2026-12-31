@@ -48,6 +48,7 @@
     `Place ${m.place} in ${m.title}, ${new Date(m.date).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: '2-digit' })}`
 </script>
 
+<section class="account-page">
 <h1>{me.username ? 'My account' : 'Choose a username'}</h1>
 <p>{me.email}</p>
 <label>Username (shown on the leaderboard) <input bind:value={username} maxlength="20" /></label>
@@ -78,3 +79,4 @@
 
 <p><button onclick={signOut}>Sign out</button> <button onclick={remove}>Delete account</button></p>
 <p><a href="/privacy" target="_blank">Privacy policy</a></p>
+</section>

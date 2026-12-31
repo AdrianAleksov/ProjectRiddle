@@ -19,6 +19,7 @@ type Game = {
   counts?: number[] // computed once, at reveal
   results?: Result[] // top 10, computed once at Finish
   shown?: boolean // true once the showrunner starts the leaderboard
+  leaderboardClosed?: boolean
 }
 type AnswerRow = { account_id: string; choice: number; ms: number }
 
@@ -28,6 +29,7 @@ const toPicks = (mask: number) => [0, 1, 2, 3].filter((i) => mask & (1 << i))
 
 export class GameRoom extends DurableObject<Env> {
   private answered: number | null = null // kept in memory to avoid re-counting rows
+  private optionCounts: number[] | null = null
   private countPending = false
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -92,6 +94,9 @@ export class GameRoom extends DurableObject<Env> {
         )
         .toArray()
       if (inserted.length && this.answered !== null) this.answered++
+      if (inserted.length && this.optionCounts) {
+        for (const pick of picks) this.optionCounts[pick]++
+      }
       await this.sendState([ws])
       this.scheduleCount()
       return
@@ -99,12 +104,24 @@ export class GameRoom extends DurableObject<Env> {
 
     if (user.role !== 'host') return
 
+    if (msg.type === 'schedule' && !user.rehearsal) {
+      if (msg.scheduledAt === null) {
+        await this.ctx.storage.delete('scheduledAt')
+      } else if (
+        !Number.isSafeInteger(msg.scheduledAt) ||
+        msg.scheduledAt % 60_000 !== 0
+      ) {
+        return
+      } else {
+        await this.ctx.storage.put('scheduledAt', msg.scheduledAt)
+      }
     // Loading copies the quiz, so later edits can't change a running show
-    if (msg.type === 'load' && game.phase === 'lobby') {
+    } else if (msg.type === 'load' && game.phase === 'lobby') {
       await this.loadQuiz(String(msg.quizId))
     } else if (msg.type !== 'host') {
       return
     } else if (msg.action === 'start' && game.phase === 'lobby' && quiz) {
+      if (!user.rehearsal) await this.ctx.storage.delete('scheduledAt')
       await this.ask(quiz, 0)
     } else if (msg.action === 'next' && game.phase === 'reveal' && quiz) {
       if (game.index + 1 < quiz.questions.length) await this.ask(quiz, game.index + 1)
@@ -119,10 +136,11 @@ export class GameRoom extends DurableObject<Env> {
     } else if (msg.action === 'reveal' && game.phase === 'locked' && question) {
       await this.save({ ...game, phase: 'reveal', counts: await this.countPicks(game.index, question.options.length) })
     } else if (msg.action === 'showBoard' && game.phase === 'ended') {
-      await this.save({ ...game, shown: true })
+      await this.save({ ...game, shown: true, leaderboardClosed: false })
     } else if (msg.action === 'hideBoard' && game.shown) {
-      await this.save({ ...game, shown: false })
+      await this.save({ ...game, shown: false, leaderboardClosed: true })
     } else if (msg.action === 'reset') {
+      if (!user.rehearsal) await this.ctx.storage.delete('scheduledAt')
       await this.newRound()
     }
     await this.sendState(this.ctx.getWebSockets())
@@ -163,6 +181,7 @@ export class GameRoom extends DurableObject<Env> {
   private async newRound() {
     await this.ctx.storage.delete(['game', 'runId'])
     this.answered = null
+    this.optionCounts = null
     await this.scheduleCleanup()
   }
 
@@ -196,6 +215,7 @@ export class GameRoom extends DurableObject<Env> {
   private async ask(quiz: Quiz, index: number) {
     const startedAt = Date.now()
     this.answered = 0
+    this.optionCounts = Array(quiz.questions[index].options.length).fill(0)
     if (index === 0) {
       const runId = crypto.randomUUID()
       await this.ctx.storage.put('runId', runId)
@@ -226,6 +246,11 @@ export class GameRoom extends DurableObject<Env> {
     )
     for (const { choice, n } of rows) for (const i of toPicks(choice)) counts[i] += n
     return counts
+  }
+
+  private async liveOptionCounts(index: number, options: number) {
+    this.optionCounts ??= await this.countPicks(index, options)
+    return this.optionCounts
   }
 
   // Most correct answers first, then lowest total time on those answers
@@ -304,12 +329,35 @@ export class GameRoom extends DurableObject<Env> {
     this.countPending = true
     setTimeout(async () => {
       this.countPending = false
-      const update: ServerMessage = {
-        type: 'count',
-        players: this.counts(),
-        answered: await this.answeredCount(),
+      const game = await this.game()
+      const quiz = await this.ctx.storage.get<Quiz>('quiz')
+      const question = quiz?.questions[game.index]
+      const active = game.phase === 'question' || game.phase === 'locked'
+      const revealed = game.phase === 'reveal'
+      const sockets = this.openSockets()
+      const hasHost = sockets.some((socket) => (socket.deserializeAttachment() as User).role === 'host')
+      const liveCountsNeeded = active && hasHost
+      const counts =
+        revealed
+          ? game.counts
+          : liveCountsNeeded && question
+            ? await this.liveOptionCounts(game.index, question.options.length)
+            : undefined
+      const answered = liveCountsNeeded || revealed ? await this.answeredCount() : undefined
+      const players = this.counts()
+      for (const socket of sockets) {
+        const user = socket.deserializeAttachment() as User
+        const canSeeAnswerCounts = revealed || (active && user.role === 'host')
+        const update: ServerMessage = {
+          type: 'count',
+          players,
+          index: game.index,
+          phase: game.phase,
+          ...(canSeeAnswerCounts && answered !== undefined ? { answered } : {}),
+          ...(canSeeAnswerCounts && counts ? { counts } : {}),
+        }
+        socket.send(JSON.stringify(update))
       }
-      for (const socket of this.openSockets()) socket.send(JSON.stringify(update))
     }, 500)
   }
 
@@ -319,7 +367,18 @@ export class GameRoom extends DurableObject<Env> {
     const question = quiz?.questions[game.index]
     const sockets = targets.filter((s) => s.readyState === WebSocket.OPEN)
     const players = this.counts()
-    const answered = await this.answeredCount()
+    const active = game.phase === 'question' || game.phase === 'locked'
+    const revealed = game.phase === 'reveal'
+    const hostTargeted = active && sockets.some((socket) => (socket.deserializeAttachment() as User).role === 'host')
+    const answerCountsVisible = revealed || hostTargeted
+    const counts =
+      active && hostTargeted && question
+        ? await this.liveOptionCounts(game.index, question.options.length)
+        : revealed
+          ? game.counts
+          : undefined
+    const answered =
+      answerCountsVisible ? await this.answeredCount() : undefined
 
     // One socket needs one row. A phase change reads the question's rows once.
     const sql = 'SELECT account_id, choice, ms FROM round_answers WHERE run_id = ? AND question_id = ?'
@@ -344,21 +403,28 @@ export class GameRoom extends DurableObject<Env> {
         role: user.role,
         phase: game.phase,
         players,
-        answered,
+        answered: revealed || (active && user.role === 'host') ? answered : undefined,
         quizTitle: quiz?.title,
         index: game.index,
         total: quiz?.questions.length ?? 0,
+        scheduledAt: (await this.ctx.storage.get<number>('scheduledAt')) ?? null,
+        leaderboardClosed: game.leaderboardClosed ?? false,
         question:
           game.phase === 'lobby' || game.phase === 'ended' || !question
             ? undefined
-            : { text: question.text, options: question.options, poll: question.poll },
+            : {
+                text: question.text,
+                options: question.options,
+                poll: question.poll,
+                correctCount: question.poll ? 0 : question.correct.length,
+              },
         remainingMs:
           game.phase === 'question' && question
             ? Math.max(0, game.startedAt + question.durationSeconds * 1000 - Date.now())
             : 0,
         mine: mine.get(user.id),
         correct: game.phase === 'reveal' ? question?.correct : undefined,
-        counts: game.phase === 'reveal' ? game.counts : undefined,
+        counts: revealed || (active && user.role === 'host') ? counts : undefined,
         // Emails stay on the server
         leaderboard: game.shown
           ? game.results?.map(({ username, correct, ms }) => ({ username, correct, ms }))
