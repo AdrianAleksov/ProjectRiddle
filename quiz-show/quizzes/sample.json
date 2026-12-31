@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "title": "Sample show",
+  "questions": [
+    { "text": "Which of these are planets?", "options": ["Mars", "The Moon", "Venus", "The Sun"], "correct": [0, 2], "durationSeconds": 20 },
+    { "text": "What is 7 × 8?", "options": ["54", "56", "63", "64"], "correct": [1], "durationSeconds": 15 }
+  ]
+}

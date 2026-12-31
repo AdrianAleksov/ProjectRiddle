@@ -1,4 +1,7 @@
 {
+  "overrides": {
+    "ws": "^8.23.4"
+  },
   "name": "quiz-show",
   "private": true,
   "version": "0.0.0",
@@ -22,5 +25,9 @@
     "typescript": "~6.0.3",
     "vite": "^8.4.5",
     "wrangler": "^4.177.0"
+  },
+  "dependencies": {
+    "naughty-words": "^1.2.0",
+    "obscenity": "^0.4.6"
   }
 }
