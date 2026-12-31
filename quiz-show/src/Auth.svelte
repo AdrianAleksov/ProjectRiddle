@@ -1,12 +1,18 @@
 <script lang="ts">
-  let { turnstileKey, reload }: { turnstileKey: string; reload: () => Promise<void> } = $props()
+  import { untrack } from 'svelte'
+  import { go } from './router.svelte.js'
+
+  //No idea why VSC is being evil here, but I can't say the file is a .ts rather than .js
+
+
+  let { page, turnstileKey, reload }: { page: string; turnstileKey: string; reload: () => Promise<void> } = $props()
 
   type Mode = 'login' | 'signup' | 'forgot' | 'confirm' | 'reset'
 
-  // Emailed links look like /#confirm=... or /#reset=...
-  const link = location.hash.match(/^#(confirm|reset)=([a-f0-9]+)/)
-  const token = link?.[2] ?? ''
-  let mode = $state<Mode>((link?.[1] as Mode) ?? 'login')
+  // App.svelte rebuilds this form on every page change, so these are read once
+  const mode = untrack(() => page as Mode)
+  // Emailed links look like /confirm#confirm=... or /reset#reset=...
+  const token = location.hash.match(/^#(?:confirm|reset)=([a-f0-9]+)/)?.[1] ?? ''
   let username = $state('')
   let email = $state('')
   let password = $state('')
@@ -23,12 +29,6 @@
     reset: ['Set a new password', 'Save password'],
   }
 
-  function show(next: Mode) {
-    mode = next
-    message = password = ''
-    widget = undefined
-  }
-
   async function submit(event: SubmitEvent) {
     event.preventDefault()
     const path = mode === 'reset' ? '/api/password' : `/api/${mode}`
@@ -42,8 +42,8 @@
     if (!res.ok) message = await res.text()
     else if (mode === 'signup' || mode === 'forgot') message = 'Check your email for the link.'
     else {
-      history.replaceState(null, '', '/')
       await reload()
+      go('/game', true)
     }
   }
 
@@ -92,9 +92,8 @@
 
 <p>
   {#if mode === 'login'}
-    <button onclick={() => show('signup')}>Create account</button>
-    <button onclick={() => show('forgot')}>Forgot password</button>
+    <a href="/signup">Create account</a> · <a href="/forgot">Forgot password</a>
   {:else}
-    <button onclick={() => show('login')}>Back to log in</button>
+    <a href="/login">Back to log in</a>
   {/if}
 </p>

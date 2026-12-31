@@ -154,7 +154,7 @@ async function authApi(request: Request, env: Env) {
       ).bind(await hash(token), email, username, username.toLowerCase(), passwordHash, Date.now() + 24 * 60 * 60 * 1000),
     ])
     return sendEmail(url, env, email, 'Confirm your account',
-      `Open this link within 24 hours to confirm your account:\n${url.origin}/#confirm=${token}\n\nIf you didn't sign up, ignore this email.`)
+      `Open this link within 24 hours to confirm your account:\n${url.origin}/confirm#confirm=${token}\n\nIf you didn't sign up, ignore this email.`)
   }
 
   if (path === '/api/confirm') {
@@ -188,7 +188,7 @@ async function authApi(request: Request, env: Env) {
         .bind(await hash(token), email, Date.now() + 60 * 60 * 1000),
     ])
     return sendEmail(url, env, email, 'Reset your password',
-      `Open this link within 1 hour to set a new password:\n${url.origin}/#reset=${token}`)
+      `Open this link within 1 hour to set a new password:\n${url.origin}/reset#reset=${token}`)
   }
 
   if (path === '/api/password') {
