@@ -1,99 +1,92 @@
 <script lang="ts">
-  import type { ClientMessage, GameState } from '../shared/types'
+  import { untrack } from 'svelte'
+  import Auth from './Auth.svelte'
+  import Account from './Account.svelte'
+  import Privacy from './Privacy.svelte'
+  import GameScreen from './GameScreen.svelte'
+  import { route, go } from './router.svelte.js'
+  //No idea why VSC is being evil here, but I can't say the file is a .ts rather than .js
+  //Worst of all one works but the other doensn't???
+  import type { Rehearsal } from './connection.svelte.ts'
+  import type { Me } from '../shared/types'
 
-  let email = $state(sessionStorage.getItem('email') ?? '')
-  let joined = $state(false)
-  let online = $state(false)
-  let notice = $state('')
-  let game = $state<GameState | null>(null)
-  let picks = $state<number[]>([])
-  let secondsLeft = $state(0)
+  const AUTH_PAGES = ['/login', '/signup', '/forgot', '/confirm', '/reset']
 
-  let socket: WebSocket
-  let endsAt = 0
+  let devEmail = $state(sessionStorage.getItem('email') ?? '')
+  let typed = $state('')
+  let config = $state<{ turnstileKey: string; devLogin: boolean } | null>(null)
+  let me = $state<Me | null>(null)
+  let rehearsal = $state<Rehearsal | null>(null)
 
-  function connect() {
-    joined = true
-    notice = ''
-    sessionStorage.setItem('email', email)
-    const protocol = location.protocol === 'https:' ? 'wss' : 'ws'
-    socket = new WebSocket(`${protocol}://${location.host}/api/ws?email=${encodeURIComponent(email)}`)
-    socket.onopen = () => (online = true)
-    socket.onmessage = (event) => {
-      game = JSON.parse(event.data) as GameState
-      endsAt = performance.now() + game.remainingMs
-      secondsLeft = Math.ceil(game.remainingMs / 1000)
-      if (game.mine) picks = game.mine.picks
-      else if (game.phase === 'lobby') picks = []
-    }
-    socket.onclose = (event) => {
-      online = false
-      if (event.code === 4000) notice = 'This account was opened in another tab.'
-      else setTimeout(connect, 1000)
-    }
+  const api = (path: string, init?: RequestInit) => fetch(`${path}?email=${encodeURIComponent(devEmail)}`, init)
+
+  async function load() {
+    config ??= await (await fetch('/api/config')).json()
+    const res = await api('/api/me')
+    me = res.ok ? await res.json() : null
   }
 
-  const send = (msg: ClientMessage) => socket.send(JSON.stringify(msg))
+  // Sends people to the page that matches their sign-in state
+  $effect(() => {
+    if (!config || route.path === '/privacy') return
+    const path = route.path
+    const emailLink = path === '/confirm' || path === '/reset'
+    if (!me) {
+      if (!AUTH_PAGES.includes(path)) go('/login', true)
+    } else if (!me.username) {
+      if (path !== '/account') go('/account', true)
+    } else if (!emailLink && path !== '/game' && path !== '/account') {
+      go('/game', true)
+    }
+  })
 
-  function toggle(i: number) {
-    picks = picks.includes(i) ? picks.filter((p) => p !== i) : [...picks, i]
+  // Fetches new medals each time the account page opens
+  $effect(() => {
+    if (route.path === '/account') untrack(load)
+  })
+
+  function testLogin() {
+    devEmail = typed
+    sessionStorage.setItem('email', typed)
+    load()
   }
 
-  setInterval(() => {
-    secondsLeft = Math.max(0, Math.ceil((endsAt - performance.now()) / 1000))
-  }, 200)
+  async function signOut() {
+    await fetch('/api/logout', { method: 'POST' })
+    sessionStorage.removeItem('email')
+    location.href = '/login'
+  }
+
+  const rehearse = (quizId: string) => (rehearsal = { quizId, run: `${Date.now()}-${Math.random()}` })
+
+  load()
 </script>
 
 <main>
-  {#if !joined}
-    <h1>Test login</h1>
-    <input type="email" placeholder="player1@test.com" bind:value={email} />
-    <button onclick={connect} disabled={!email.includes('@')}>Join</button>
-  {:else if notice}
-    <p>{notice}</p>
-  {:else if !game || !online}
-    <p>Connecting… If this stays, check .dev.vars and restart the server.</p>
-  {:else}
-    <p>{game.role === 'host' ? 'Showrunner' : 'Player'}: {email}</p>
-    <p>Players: {game.players}. Answered: {game.answered}.</p>
-
-    {#if game.role === 'host'}
-      <div class="controls">
-        <button onclick={() => send({ type: 'host', action: 'start' })} disabled={game.phase !== 'lobby'}>Start</button>
-        <button onclick={() => send({ type: 'host', action: 'lock' })} disabled={game.phase !== 'question'}>Lock</button>
-        <button onclick={() => send({ type: 'host', action: 'reveal' })} disabled={game.phase !== 'locked'}>Reveal</button>
-        <button onclick={() => send({ type: 'host', action: 'reset' })}>Reset</button>
-      </div>
+  {#if route.path === '/privacy'}
+    <Privacy />
+  {:else if !config}
+    <p>Loading…</p>
+  {:else if AUTH_PAGES.includes(route.path)}
+    {#key route.path}
+      <Auth page={route.path.slice(1)} turnstileKey={config.turnstileKey} reload={load} />
+    {/key}
+    {#if route.path === '/login' && config.devLogin}
+      <h2>Test login</h2>
+      <input type="email" placeholder="player1@test.com" bind:value={typed} />
+      <button onclick={testLogin} disabled={!typed.includes('@')}>Join</button>
     {/if}
-
-    {#if !game.question}
-      <h1>Waiting for the host</h1>
+    <p><a href="/privacy" target="_blank">Privacy policy</a></p>
+  {:else if me}
+    {#if me.username && !rehearsal}
+      <nav><a href="/game">Game</a><a href="/account">{me.username}</a></nav>
+    {/if}
+    {#if route.path === '/account' || !me.username}
+      <Account {me} {api} reload={load} {signOut} back={() => go('/game')} />
+    {:else if rehearsal}
+      <GameScreen email={devEmail} {rehearsal} exit={() => (rehearsal = null)} />
     {:else}
-      <h1>{game.question.text}</h1>
-      {#if game.phase === 'question'}<p>{secondsLeft} seconds left</p>{/if}
-      {#if game.phase === 'locked'}<p>Answers are locked</p>{/if}
-
-      {#each game.question.options as option, i}
-        <button
-          class="option"
-          class:picked={picks.includes(i)}
-          class:correct={game.correct?.includes(i)}
-          disabled={game.role === 'host' || game.phase !== 'question' || !!game.mine}
-          onclick={() => toggle(i)}
-        >
-          {option}
-          {#if game.counts}({game.counts[i]} picked){/if}
-          {#if game.correct?.includes(i)}✓{/if}
-        </button>
-      {/each}
-
-      {#if game.role === 'player'}
-        {#if game.mine}
-          <p>Answer locked in at {game.mine.ms} ms</p>
-        {:else if game.phase === 'question'}
-          <button onclick={() => send({ type: 'answer', picks: $state.snapshot(picks) })} disabled={!picks.length}>Submit</button>
-        {/if}
-      {/if}
+      <GameScreen email={devEmail} {rehearse} />
     {/if}
   {/if}
 </main>
