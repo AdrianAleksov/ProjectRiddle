@@ -1,11 +1,13 @@
 /// <reference path="../worker-configuration.d.ts" />
 import { DurableObject } from 'cloudflare:workers'
 import { parseQuiz, type Quiz } from '../shared/quiz'
+import { accountApi, getUser } from './auth'
+export { PasswordHasher } from './hasher'
 import type { ClientMessage, GameState, LeaderboardEntry, Phase, Role, ServerMessage } from '../shared/types'
 
 // rehearsal is set only for the showrunner's private practice room
 // rehearsal is set only for the showrunner's private practice room
-type User = { email: string; role: Role; rehearsal?: { quizId: string; run: string } }
+type User = { id: string; role: Role; rehearsal?: { quizId: string; run: string } }
 type Result = LeaderboardEntry & { account_id: string }
 const KEEP_MS = 5 * 24 * 60 * 60 * 1000 // how long live answers are kept
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -45,10 +47,10 @@ export class GameRoom extends DurableObject<Env> {
     }
 
     // One active connection per account
-    for (const old of this.ctx.getWebSockets(user.email)) old.close(4000, 'Opened elsewhere')
+    for (const old of this.ctx.getWebSockets(user.id)) old.close(4000, 'Opened elsewhere')
 
     const [client, server] = Object.values(new WebSocketPair())
-    this.ctx.acceptWebSocket(server, [user.email])
+    this.ctx.acceptWebSocket(server, [user.id])
     server.serializeAttachment(user)
     await this.sendState([server]) // full state only to the newcomer
     this.scheduleCount()
@@ -60,6 +62,7 @@ export class GameRoom extends DurableObject<Env> {
     let msg: ClientMessage
     try {
       msg = JSON.parse(raw)
+      if (!msg) return
     } catch {
       return
     }
@@ -85,7 +88,7 @@ export class GameRoom extends DurableObject<Env> {
            VALUES (?, ?, ?, ?, ?, ?)
            ON CONFLICT (run_id, question_id, account_id) DO NOTHING
            RETURNING choice`,
-          await this.runId(), game.index, user.email, toMask(picks), now - game.startedAt, now,
+          await this.runId(), game.index, user.id, toMask(picks), now - game.startedAt, now,
         )
         .toArray()
       if (inserted.length && this.answered !== null) this.answered++
@@ -234,7 +237,7 @@ export class GameRoom extends DurableObject<Env> {
       .join(', ')
     if (!key) return []
 
-    return this.ctx.storage.sql
+    const top = this.ctx.storage.sql
       .exec<{ account_id: string; correct: number; ms: number }>(
         `WITH answer_key(question_id, choice) AS (VALUES ${key})
          SELECT account_id, COUNT(*) AS correct, SUM(ms) AS ms
@@ -244,8 +247,19 @@ export class GameRoom extends DurableObject<Env> {
         await this.runId(),
       )
       .toArray()
-      // Placeholder username. Replace with the one from the account panel.
-      .map((r) => ({ ...r, username: r.account_id.split('@')[0] }))
+    if (!top.length) return []
+
+    // Usernames come from the accounts. Deleted accounts drop out.
+    const { results } = await this.env.DB.prepare(
+      `SELECT id, username FROM accounts WHERE id IN (${top.map(() => '?').join(', ')})`,
+    )
+      .bind(...top.map((r) => r.account_id))
+      .all<{ id: string; username: string }>()
+    const names = new Map(results.map((a) => [a.id, a.username]))
+    return top.flatMap((r) => {
+      const username = names.get(r.account_id)
+      return username ? [{ ...r, username }] : []
+    })
   }
 
   // Permanent history. Only live shows reach this.
@@ -270,7 +284,7 @@ export class GameRoom extends DurableObject<Env> {
 
   private counts() {
     const users = this.openSockets().map((s) => s.deserializeAttachment() as User)
-    return new Set(users.filter((u) => u.role === 'player' || u.rehearsal).map((u) => u.email)).size
+    return new Set(users.filter((u) => u.role === 'player' || u.rehearsal).map((u) => u.id)).size
   }
 
   private async answeredCount() {
@@ -316,7 +330,7 @@ export class GameRoom extends DurableObject<Env> {
             `${sql} AND account_id = ?`,
             runId,
             game.index,
-            (sockets[0].deserializeAttachment() as User).email,
+            (sockets[0].deserializeAttachment() as User).id,
           )
         : this.ctx.storage.sql.exec<AnswerRow>(sql, runId, game.index)
     const mine = new Map(
@@ -342,7 +356,7 @@ export class GameRoom extends DurableObject<Env> {
           game.phase === 'question' && question
             ? Math.max(0, game.startedAt + question.durationSeconds * 1000 - Date.now())
             : 0,
-        mine: mine.get(user.email),
+        mine: mine.get(user.id),
         correct: game.phase === 'reveal' ? question?.correct : undefined,
         counts: game.phase === 'reveal' ? game.counts : undefined,
         // Emails stay on the server
@@ -355,21 +369,15 @@ export class GameRoom extends DurableObject<Env> {
   }
 }
 
-// DEVELOPMENT LOGIN: trusts the typed email. Google sign-in replaces this.
-function getUser(url: URL, env: Env): User | null {
-  const email = url.searchParams.get('email')?.trim().toLowerCase()
-  if (String(env.DEV_LOGIN) !== 'true' || !email) return null
-  const admins = String(env.ADMIN_EMAILS).toLowerCase().split(',').map((s) => s.trim())
-  return { email, role: admins.includes(email) ? 'host' : 'player' }
-}
-
 async function quizApi(request: Request, env: Env, id?: string, history?: boolean) {
   if (history) {
     if (request.method !== 'GET') return new Response('Not allowed', { status: 405 })
     const { results } = await env.DB.prepare(
       `SELECT shows.id AS showId, quiz_title AS title, completed_at AS completedAt,
-              place, username, account_id AS email, correct, ms
+              place, COALESCE(accounts.username, winners.username) AS username,
+              accounts.email AS email, correct, ms
        FROM shows LEFT JOIN winners ON winners.show_id = shows.id
+       LEFT JOIN accounts ON accounts.id = winners.account_id
        WHERE quiz_id = ? ORDER BY completed_at DESC, place`,
     )
       .bind(id)
@@ -431,7 +439,14 @@ export default {
     const url = new URL(request.url)
     if (url.pathname === '/api/health') return Response.json({ ok: true })
 
-    const user = getUser(url, env)
+    // Block requests sent by other websites using a signed-in visitor's cookie
+    const origin = request.headers.get('Origin')
+    if (origin && origin !== url.origin) return new Response('Forbidden', { status: 403 })
+
+    const account = await accountApi(request, env)
+    if (account) return account
+
+    const user = await getUser(request, env)
     if (!user) return new Response('Unauthorized', { status: 401 })
 
     if (url.pathname === '/api/ws') {
@@ -439,14 +454,16 @@ export default {
         return new Response('Expected WebSocket', { status: 426 })
       }
       const headers = new Headers(request.headers)
+      if (!user.username) return new Response('Choose a username first', { status: 403 })
+      const player: User = { id: user.id, role: user.role }
       let room = 'main'
       const quizId = url.searchParams.get('rehearse')
       if (quizId) {
         if (user.role !== 'host') return new Response('Forbidden', { status: 403 })
-        user.rehearsal = { quizId, run: url.searchParams.get('run') ?? '' }
-        room = `rehearsal:${user.email}`
+        player.rehearsal = { quizId, run: url.searchParams.get('run') ?? '' }
+        room = `rehearsal:${user.id}`
       }
-      headers.set('x-user', JSON.stringify(user))
+      headers.set('x-user', JSON.stringify(player))
       return env.GAME_ROOM.getByName(room).fetch(new Request(request, { headers }))
     }
 

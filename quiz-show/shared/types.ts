@@ -32,3 +32,9 @@ export interface GameState {
 
 export type CountUpdate = { type: 'count'; players: number; answered: number }
 export type ServerMessage = GameState | CountUpdate
+
+export interface Me {
+  username: string | null
+  email: string
+  medals: { showId: string; title: string; date: number; place: number }[]
+}

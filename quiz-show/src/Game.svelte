@@ -6,11 +6,13 @@
 
   let {
     email,
+    name,
     rehearsal,
     rehearse = () => {},
     exit,
   }: {
-    email: string
+    email: string // only set for the test login
+    name: string
     rehearsal?: { quizId: string; run: string }
     rehearse?: (quizId: string) => void
     exit?: () => void
@@ -104,7 +106,7 @@
     </div>
   {/if}
 
-  {#if !rehearsal}<p>{isHost ? 'Showrunner' : 'Player'}: {email}</p>{/if}
+  {#if !rehearsal}<p>{isHost ? 'Showrunner' : 'Player'}: {name}</p>{/if}
   <p>Players: {game.players}. Answered: {game.answered}.</p>
 
   {#if isHost && !rehearsal}
