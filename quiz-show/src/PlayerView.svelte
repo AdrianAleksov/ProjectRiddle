@@ -148,32 +148,43 @@
                 : `Pick ${game.question.correctCount} correct answer${game.question.correctCount === 1 ? '' : 's'}`}
             </p>
             <h1>{game.question.text}</h1>
-            {#if game.phase === 'question'}<p>{live.secondsLeft} seconds left</p>{/if}
-            {#if game.phase === 'locked'}<p>Answers are locked</p>{/if}
+            <p class="question-status">
+              {#if game.phase === 'question'}{live.secondsLeft} seconds left{:else if game.phase === 'locked'}Answers are locked{/if}
+            </p>
 
-            {#each game.question.options as option, i}
-              <button
-                class={{ option: true, picked: picks.includes(i), correct: isCorrect(i), wrong: isWrong(i) }}
-                disabled={game.phase !== 'question' || !!game.mine}
-                onclick={() => toggle(i)}
-              >
-                <span>{option}</span>
-                <span class="option-right">
-                  {#if game.phase === 'reveal'}
-                    <span class="option-count">{game.counts?.[i] ?? 0} picked</span>
+            <div class="option-list">
+              {#each Array.from({ length: 4 }) as _, i}
+                <div class="option-slot">
+                  {#if game.question.options[i] !== undefined}
+                    <button
+                      class={{ option: true, picked: picks.includes(i), correct: isCorrect(i), wrong: isWrong(i) }}
+                      disabled={game.phase !== 'question' || !!game.mine}
+                      onclick={() => toggle(i)}
+                    >
+                      <span>{game.question.options[i]}</span>
+                      <span class="option-right">
+                        {#if game.phase === 'reveal'}
+                          <span class="option-count">{game.counts?.[i] ?? 0} picked</span>
+                        {/if}
+                        <span class="answer-feedback">{#if isCorrect(i)}✓{:else if isWrong(i)}✕{/if}</span>
+                      </span>
+                    </button>
+                  {:else}
+                    <div class="option-placeholder" aria-hidden="true"></div>
                   {/if}
-                  <span class="answer-feedback">{#if isCorrect(i)}✓{:else if isWrong(i)}✕{/if}</span>
-                </span>
-              </button>
-            {/each}
+                </div>
+              {/each}
+            </div>
 
-            {#if game.mine}
-              <p>{game.question.poll ? 'Vote sent' : `Answer locked in at ${game.mine.ms} ms`}</p>
-            {:else if game.phase === 'question'}
-              <button onclick={() => live.send({ type: 'answer', picks: $state.snapshot(picks) })} disabled={!picks.length}>
-                {game.question.poll ? 'Vote' : 'Submit'}
-              </button>
-            {/if}
+            <div class="answer-action">
+              {#if game.mine}
+                <p>{game.question.poll ? 'Vote sent' : `Answer locked in at ${game.mine.ms} ms`}</p>
+              {:else if game.phase === 'question'}
+                <button onclick={() => live.send({ type: 'answer', picks: $state.snapshot(picks) })} disabled={!picks.length}>
+                  {game.question.poll ? 'Vote' : 'Submit'}
+                </button>
+              {/if}
+            </div>
           </div>
         {/if}
       </div>

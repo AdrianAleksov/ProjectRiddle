@@ -67,74 +67,100 @@
 </script>
 
 <section class="admin-page">
-<h1>Showrunner panel</h1>
+  <header class="admin-heading"><h1>Showrunner panel</h1></header>
 
-<section class="status">
-  <div><strong>{game.players}</strong> players</div>
-  {#if game.phase === 'question' || game.phase === 'locked' || game.phase === 'reveal'}
-    <div><strong>{game.answered ?? 0}</strong> answered</div>
-  {/if}
-  <div><strong>{game.phase}</strong> {game.phase === 'question' ? `${live.secondsLeft} s` : ''}</div>
-</section>
-
-<p>Loaded quiz: {game.quizTitle ?? 'none'}</p>
-<section class="show-schedule-admin">
-  <h2>Show schedule</h2>
-  <form onsubmit={setSchedule}>
-    <label>
-      Date and time <span>(your local time, minute precision)</span>
-      <input type="datetime-local" step="60" required bind:value={scheduleInput} />
-    </label>
-    <div class="schedule-actions">
-      <button type="submit">Set show time</button>
-      <button type="button" class="secondary" onclick={clearSchedule} disabled={game.scheduledAt === null}>
-        Clear schedule
-      </button>
-    </div>
-  </form>
-  {#if game.scheduledAt !== null}
-    <p>Currently scheduled for {formatSchedule(game.scheduledAt)}</p>
-    <p class="admin-countdown" role="timer" aria-live="off">
-      <span>Time remaining</span>
-      <strong>{scheduleCountdown}</strong>
-    </p>
-  {:else}
-    <p>No show time is set.</p>
-  {/if}
-  {#if scheduleError}<p role="alert">{scheduleError}</p>{/if}
-</section>
-<HostControls {live} />
-
-{#if game.question}
-  <section>
-    <h2>Question {game.index + 1} of {game.total}: {game.question.text}</h2>
-    <ul>
-      {#each game.question.options as option, i}
-        <li>
-          {option}
-          {#if game.counts}({game.counts[i]} picked){/if}
-          {#if game.correct?.includes(i)}✓{/if}
-        </li>
-      {/each}
-    </ul>
+  <section class="status admin-status">
+    <h2>Live status</h2>
+    <div><strong>{game.players}</strong> players</div>
+    {#if game.phase === 'question' || game.phase === 'locked' || game.phase === 'reveal'}
+      <div><strong>{game.answered ?? 0}</strong> answered</div>
+    {/if}
+    <div><strong>{game.phase}</strong> {game.phase === 'question' ? `${live.secondsLeft} s` : ''}</div>
   </section>
-{:else if game.phase === 'ended'}
-  <p>Quiz finished.</p>
-  <button onclick={() => (cleanFeed = true)}>Open clean feed</button>
-  <p>Click once to start the leaderboard, twice quickly to end it.</p>
-{:else}
-  <p>{game.total ? 'Ready. Press Start when the host is ready.' : 'Load a quiz from the list below.'}</p>
-  <QuizList {email} {rehearse} load={(quizId) => live.send({ type: 'load', quizId })} />
-{/if}
 
-{#if cleanFeed && game.phase === 'ended'}
-  <Leaderboard
-    entries={game.leaderboard}
-    start={() => live.host('showBoard')}
-    close={() => {
-      live.host('hideBoard')
-      cleanFeed = false
-    }}
-  />
-{/if}
+  <section class="show-schedule-admin">
+    <h2>Show schedule</h2>
+    <form onsubmit={setSchedule}>
+      <label>
+        Date and time <span>(your local time, minute precision)</span>
+        <input
+          type="datetime-local"
+          step="60"
+          required
+          bind:value={scheduleInput}
+          disabled={game.phase !== 'lobby'}
+        />
+      </label>
+      <div class="schedule-actions">
+        <button type="submit" disabled={game.phase !== 'lobby'}>Set show time</button>
+        <button
+          type="button"
+          class="secondary"
+          onclick={clearSchedule}
+          disabled={game.phase !== 'lobby' || game.scheduledAt === null}
+        >
+          Clear schedule
+        </button>
+      </div>
+    </form>
+    {#if game.scheduledAt !== null}
+      <p>Currently scheduled for {formatSchedule(game.scheduledAt)}</p>
+      <p class="admin-countdown" role="timer" aria-live="off">
+        <span>Time remaining</span>
+        <strong>{scheduleCountdown}</strong>
+      </p>
+    {:else}
+      <p>No show time is set.</p>
+    {/if}
+    {#if scheduleError}<p role="alert">{scheduleError}</p>{/if}
+  </section>
+
+  <section class="admin-control-panel">
+    <h2>Show controls</h2>
+    <HostControls {live} />
+    <p class="loaded-quiz">Loaded quiz: <strong>{game.quizTitle ?? 'none'}</strong></p>
+  </section>
+
+  {#if game.question}
+    <section class="admin-live-panel">
+      <h2>Question {game.index + 1} of {game.total}: {game.question.text}</h2>
+      <ul>
+        {#each game.question.options as option, i}
+          <li>
+            {option}
+            {#if game.counts}({game.counts[i]} picked){/if}
+            {#if game.correct?.includes(i)}✓{/if}
+          </li>
+        {/each}
+      </ul>
+    </section>
+  {:else if game.phase === 'ended'}
+    <section class="admin-live-panel">
+      <p>Quiz finished.</p>
+      <button onclick={() => (cleanFeed = true)}>Open clean feed</button>
+      <p>Click once to start the leaderboard, twice quickly to end it.</p>
+    </section>
+  {:else}
+    <section class="admin-live-panel">
+      <p>{game.total ? 'Ready. Press Start when the host is ready.' : 'Load a quiz from the list below.'}</p>
+    </section>
+  {/if}
+
+  <section
+    class={{ 'admin-library-panel': true, disabled: game.phase !== 'lobby' }}
+    inert={game.phase !== 'lobby'}
+  >
+    <QuizList {email} {rehearse} load={(quizId) => live.send({ type: 'load', quizId })} />
+  </section>
+
+  {#if cleanFeed && game.phase === 'ended'}
+    <Leaderboard
+      entries={game.leaderboard}
+      start={() => live.host('showBoard')}
+      close={() => {
+        live.host('hideBoard')
+        cleanFeed = false
+      }}
+    />
+  {/if}
 </section>
